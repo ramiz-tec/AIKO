@@ -7,7 +7,11 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
-from backend.DesignGeneration import generate_design_parts
+from backend.DesignGeneration import (
+    SUPPORTED_SHAPES,
+    generate_design_parts,
+    validate_mesh_geometry,
+)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -16,8 +20,10 @@ PROJECT_TYPES = {
     "3D": {".aiko3d", ".obj", ".stl"},
     "Circuits": {".aikocircuit", ".brd", ".circ", ".ino", ".json", ".txt"},
 }
-PRIMITIVES = {"box", "sphere", "cylinder"}
+PRIMITIVES = SUPPORTED_SHAPES - {"mesh"}
+_SHAPE_PATTERN = "|".join(sorted(PRIMITIVES))
 WORKBENCH_STATE_FILE = ".aiko-workbench-state.json"
+WORKBENCH_ORDER_FILE = ".aiko-workbench-order.json"
 
 
 def _part(
@@ -208,29 +214,180 @@ def import_project(
 
 
 def move_project(source_path: str | Path, destination_folder: str | Path) -> Path:
-    source = Path(source_path).expanduser().resolve(strict=True)
-    if not source.is_file():
-        raise ValueError("Only workspace files can be moved between folders.")
-    project_type = next(
-        (
-            candidate
-            for candidate in PROJECT_TYPES
-            if source.is_relative_to((WORKSPACE_ROOT / candidate).resolve())
-        ),
-        None,
-    )
-    if project_type is None:
-        raise ValueError("The file is not inside an AIKO workspace.")
+    return move_workspace_entry(source_path, destination_folder)
+
+
+def _validated_workspace_entry(path: str | Path) -> tuple[Path, str]:
+    entry = Path(path).expanduser().resolve(strict=True)
+    root = WORKSPACE_ROOT.resolve()
+    for project_type in PROJECT_TYPES:
+        project_root = (root / project_type).resolve()
+        if entry.is_relative_to(project_root) and entry != project_root:
+            if entry.is_dir() or entry.is_file():
+                return entry, project_type
+            break
+    raise ValueError("Choose a file or folder inside an AIKO workspace.")
+
+
+def _unique_entry_path(directory: Path, name: str) -> Path:
+    destination = directory / name
+    if not destination.exists():
+        return destination
+    if name.lower().endswith(".tinkercad.json"):
+        suffix = ".tinkercad.json"
+        stem = name[:-len(suffix)]
+    else:
+        stem, suffix = destination.stem, destination.suffix
+    index = 2
+    while True:
+        candidate = directory / f"{stem}_{index}{suffix}"
+        if not candidate.exists():
+            return candidate
+        index += 1
+
+
+def _update_active_project_path(
+    source: Path,
+    destination: Path,
+    active_project: Path | None,
+) -> None:
+    if active_project is None:
+        return
+    try:
+        relative = active_project.relative_to(source)
+    except ValueError:
+        return
+    set_active_project(destination / relative)
+
+
+def move_workspace_entry(
+    source_path: str | Path,
+    destination_folder: str | Path,
+) -> Path:
+    source, project_type = _validated_workspace_entry(source_path)
     destination_directory = _validated_target_directory(
         project_type, destination_folder
     )
+    if source.is_dir() and (
+        destination_directory == source
+        or destination_directory.is_relative_to(source)
+    ):
+        raise ValueError("A folder cannot be moved inside itself.")
+    if destination_directory == source.parent:
+        return source
     destination = destination_directory / source.name
     if destination.exists():
-        raise FileExistsError(f"A file named {source.name!r} already exists there.")
+        raise FileExistsError(
+            f"An item named {source.name!r} already exists in that folder."
+        )
     active_project = get_active_project() if project_type == "3D" else None
     shutil.move(str(source), str(destination))
-    if active_project == source:
-        set_active_project(destination)
+    _update_active_project_path(source, destination, active_project)
+    return destination
+
+
+def rename_workspace_entry(
+    path: str | Path,
+    new_name: str,
+) -> Path:
+    source, _project_type = _validated_workspace_entry(path)
+    cleaned_name = _safe_name(new_name)
+    link_details = None
+    if source.is_file():
+        if source.name.lower().endswith(".tinkercad.json"):
+            original_suffix = ".tinkercad.json"
+            supplied_name = cleaned_name
+            if supplied_name.lower().endswith(original_suffix):
+                supplied_name = supplied_name[:-len(original_suffix)]
+            cleaned_name = f"{supplied_name}{original_suffix}"
+            try:
+                link_details = json.loads(source.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as error:
+                raise ValueError(f"Could not read Tinkercad link: {error}") from error
+            if not isinstance(link_details, dict):
+                raise ValueError("The Tinkercad link has an invalid format.")
+        else:
+            original_suffix = source.suffix
+            supplied_suffix = Path(cleaned_name).suffix
+            if supplied_suffix and supplied_suffix.casefold() != original_suffix.casefold():
+                raise ValueError("Keep the file's existing extension when renaming it.")
+            if not supplied_suffix:
+                cleaned_name = f"{cleaned_name}{original_suffix}"
+    if not cleaned_name.strip(" ."):
+        raise ValueError("Provide a valid new workspace name.")
+    destination = source.with_name(cleaned_name)
+    if destination == source:
+        return source
+    if destination.exists():
+        raise FileExistsError(f"An item named {cleaned_name!r} already exists.")
+    active_project = get_active_project() if _project_type == "3D" else None
+    source.rename(destination)
+    if link_details is not None:
+        link_details["name"] = destination.name[:-len(".tinkercad.json")]
+        destination.write_text(
+            json.dumps(link_details, indent=2),
+            encoding="utf-8",
+        )
+    _update_active_project_path(source, destination, active_project)
+    return destination
+
+
+def duplicate_workspace_entry(
+    path: str | Path,
+    destination_folder: str | Path | None = None,
+) -> Path:
+    source, project_type = _validated_workspace_entry(path)
+    directory = (
+        source.parent
+        if destination_folder is None
+        else _validated_target_directory(project_type, destination_folder)
+    )
+    if source.is_file() and source.name.lower().endswith(".tinkercad.json"):
+        suffix = ".tinkercad.json"
+        stem = source.name[:-len(suffix)]
+    elif source.is_file():
+        stem, suffix = source.stem, source.suffix
+    else:
+        stem, suffix = source.name, ""
+    destination_name = (
+        f"{stem}_copy{suffix}" if source.is_file()
+        else f"{source.name}_copy"
+    )
+    destination = _unique_entry_path(directory, destination_name)
+    link_details = None
+    if source.is_file() and source.name.lower().endswith(".tinkercad.json"):
+        try:
+            link_details = json.loads(source.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as error:
+            raise ValueError(f"Could not read Tinkercad link: {error}") from error
+        if not isinstance(link_details, dict):
+            raise ValueError("The Tinkercad link has an invalid format.")
+    if source.is_dir():
+        if destination == source or destination.is_relative_to(source):
+            raise ValueError("A folder cannot be copied inside itself.")
+        shutil.copytree(source, destination, symlinks=True)
+    else:
+        shutil.copy2(source, destination)
+        if link_details is not None:
+            link_details["name"] = destination.name[:-len(".tinkercad.json")]
+            destination.write_text(
+                json.dumps(link_details, indent=2),
+                encoding="utf-8",
+            )
+    return destination
+
+
+def remove_workspace_folder(path: str | Path) -> Path:
+    source, _ = _validated_workspace_entry(path)
+    if not source.is_dir():
+        raise ValueError("Choose a workspace folder to move to recoverable trash.")
+    trash = (WORKSPACE_ROOT / ".Trash").resolve()
+    trash.mkdir(parents=True, exist_ok=True)
+    destination = _unique_entry_path(trash, source.name)
+    active_project = get_active_project()
+    shutil.move(str(source), str(destination))
+    if active_project is not None and active_project.is_relative_to(source):
+        clear_active_project()
     return destination
 
 
@@ -312,6 +469,39 @@ def save_item_order(folder: str | Path, project_type: str, paths: list[str]) -> 
     )
 
 
+def load_workbench_order() -> list[str]:
+    order_path = WORKSPACE_ROOT.resolve() / WORKBENCH_ORDER_FILE
+    try:
+        order = json.loads(order_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+    except (OSError, json.JSONDecodeError) as error:
+        raise ValueError(f"Could not read workbench item order: {error}") from error
+    if not isinstance(order, list) or any(not isinstance(path, str) for path in order):
+        raise ValueError("The saved workbench item order is invalid.")
+    return order
+
+
+def save_workbench_order(paths: list[str]) -> None:
+    workspace_root = WORKSPACE_ROOT.resolve()
+    normalized_paths = []
+    for path in paths:
+        project_path = Path(path).expanduser().resolve(strict=True)
+        if not project_path.is_relative_to(workspace_root) or not project_path.is_file():
+            raise ValueError("Workbench order can only include workspace files.")
+        normalized_paths.append(str(project_path))
+    order_path = workspace_root / WORKBENCH_ORDER_FILE
+    temporary_path = order_path.with_name(f"{order_path.name}.tmp")
+    try:
+        temporary_path.write_text(
+            json.dumps(normalized_paths, indent=2),
+            encoding="utf-8",
+        )
+        temporary_path.replace(order_path)
+    except OSError as error:
+        raise ValueError(f"Could not save workbench item order: {error}") from error
+
+
 def create_design(prompt: str, folder: str | Path | None = None) -> Path:
     if not prompt or not prompt.strip():
         raise ValueError("Describe the 3D project to create.")
@@ -322,10 +512,19 @@ def create_design(prompt: str, folder: str | Path | None = None) -> Path:
 
     parts = generate_design_parts(prompt.strip())
     safe_prompt = _safe_name(prompt)[:48]
-    path = destination_directory / f"{safe_prompt}.aiko3d"
-    if path.exists():
-        path = destination_directory / f"{safe_prompt}_{len(list(destination_directory.glob(safe_prompt + '*'))) + 1}.aiko3d"
-    save_design(path, {"name": safe_prompt, "prompt": prompt.strip(), "parts": parts})
+    stem = safe_prompt
+    suffix = 2
+    while any(
+        (destination_directory / f"{stem}{extension}").exists()
+        for extension in (".aiko3d", ".obj")
+    ):
+        stem = f"{safe_prompt}_{suffix}"
+        suffix += 1
+    path = destination_directory / f"{stem}.aiko3d"
+    obj_path = destination_directory / f"{stem}.obj"
+    design = {"name": stem, "prompt": prompt.strip(), "parts": parts}
+    save_design(path, design)
+    export_design_to_obj(path, obj_path)
     set_active_project(path)
     return path
 
@@ -449,6 +648,171 @@ def parse_workspace_command(query: str) -> tuple[str, str] | None:
         flags=re.IGNORECASE,
     )
     normalized = normalized.strip(" \t\r\n.,!?")
+
+    match = re.fullmatch(
+        r"rename\s+(?:the\s+)?(?:workspace\s+)?"
+        r"(file|folder|project|item)\s+(.+?)\s+to\s+(.+)",
+        normalized,
+        re.IGNORECASE,
+    )
+    if match:
+        return "rename_entry", "|".join(
+            value.strip(" \"'") for value in match.groups()[1:]
+        )
+    match = re.fullmatch(
+        r"(?:duplicate|copy)\s+(?:the\s+)?(?:workspace\s+)?"
+        r"(?:file|folder|project|item)\s+(.+?)"
+        r"(?:\s+to\s+(?:the\s+)?(?:workspace\s+)?folder\s+(.+))?",
+        normalized,
+        re.IGNORECASE,
+    )
+    if match:
+        source, destination = match.groups()
+        source = source.strip(" \"'")
+        destination = destination.strip(" \"'") if destination else ""
+        return "duplicate_entry", f"{source}|{destination}"
+    match = re.fullmatch(
+        r"move\s+(?:the\s+)?(?:workspace\s+)?"
+        r"(file|folder|project|item)\s+(.+?)\s+to\s+"
+        r"(?:the\s+)?(?:workspace\s+)?folder\s+(.+)",
+        normalized,
+        re.IGNORECASE,
+    )
+    if match:
+        return "move_entry", "|".join(
+            value.strip(" \"'") for value in match.groups()[1:]
+        )
+    match = re.fullmatch(
+        r"(?:delete|remove)\s+(?:the\s+)?(?:workspace\s+)?folder(?:\s+(.+))?",
+        normalized,
+        re.IGNORECASE,
+    )
+    if match:
+        return "remove_folder", (match.group(1) or "").strip(" \"'")
+    match = re.fullmatch(
+        r"move\s+(?:the\s+)?(?:selected|focused)\s+"
+        r"(?:hologram|workbench\s+item)\s+(?:to\s+(?:the\s+)?)?"
+        r"(left|right|up|down|forward|back)"
+        r"(?:\s+by\s+(-?\d+(?:\.\d+)?))?"
+        r"(?:\s+(?:inches|inch|units?))?",
+        normalized,
+        re.IGNORECASE,
+    )
+    if match:
+        direction, distance = match.groups()
+        amount = float(distance) if distance else 2.0
+        axis, sign = {
+            "left": ("x", -1),
+            "right": ("x", 1),
+            "down": ("y", -1),
+            "up": ("y", 1),
+            "back": ("z", -1),
+            "forward": ("z", 1),
+        }[direction.casefold()]
+        return "move_hologram", f"|{axis}|{sign * amount:g}"
+    match = re.fullmatch(
+        r"move\s+(?:the\s+)?(?:hologram|workbench\s+item)\s+(.+?)"
+        r"\s+(?:to\s+(?:the\s+)?)?(left|right|up|down|forward|back)"
+        r"(?:\s+by\s+(-?\d+(?:\.\d+)?))?"
+        r"(?:\s+(?:inches|inch|units?))?",
+        normalized,
+        re.IGNORECASE,
+    )
+    if match:
+        name, direction, distance = match.groups()
+        amount = float(distance) if distance else 2.0
+        axis, sign = {
+            "left": ("x", -1),
+            "right": ("x", 1),
+            "down": ("y", -1),
+            "up": ("y", 1),
+            "back": ("z", -1),
+            "forward": ("z", 1),
+        }[direction.casefold()]
+        return "move_hologram", f"{name.strip(' \"')}|{axis}|{sign * amount:g}"
+    match = re.fullmatch(
+        r"(?:combine|snap)\s+(?:the\s+)?hologram\s+(.+?)\s+with\s+(.+)",
+        normalized,
+        re.IGNORECASE,
+    )
+    if match:
+        return "combine_holograms", "|".join(
+            value.strip(" \"'") for value in match.groups()
+        )
+    match = re.fullmatch(
+        r"(?:move|reorder)\s+(?:the\s+)?(?:hologram|workbench\s+item)\s+"
+        r"(.+?)\s+(?:to\s+(?:the\s+)?(top|bottom|front|back)|"
+        r"(before|after)\s+(.+))",
+        normalized,
+        re.IGNORECASE,
+    )
+    if match:
+        name, destination, relation, other_name = match.groups()
+        name = name.strip(" \"'")
+        if destination:
+            target = "top" if destination.casefold() in {"top", "front"} else "bottom"
+            return "reorder_hologram", f"{name}|{target}"
+        return "reorder_hologram", (
+            f"{name}|{relation.casefold()}|{other_name.strip(' \"')}"
+        )
+    match = re.fullmatch(
+        r"(?:move|reorder)\s+(?:the\s+)?(?:workspace\s+)?"
+        r"(file|folder|project|item)\s+(.+?)\s+"
+        r"(?:to\s+(?:the\s+)?(top|bottom|front|back)|"
+        r"(before|after)\s+(.+))",
+        normalized,
+        re.IGNORECASE,
+    )
+    if match:
+        _, name, destination, relation, other_name = match.groups()
+        name = name.strip(" \"'")
+        if destination:
+            target = "top" if destination.casefold() in {"top", "front"} else "bottom"
+            return "reorder_entry", f"{name}|{target}"
+        return "reorder_entry", (
+            f"{name}|{relation.casefold()}|{other_name.strip(' \"')}"
+        )
+    match = re.fullmatch(
+        r"(?:align|line\s+up)\s+(?:the\s+)?part\s+(.+?)\s+"
+        r"(?:with|to)\s+(?:the\s+)?part\s+(.+?)\s+"
+        r"(?:on|along)\s+([xyz])(?:\s+axis)?",
+        normalized,
+        re.IGNORECASE,
+    )
+    if match:
+        moving_name, target_name, axis = match.groups()
+        return "align_parts", (
+            f"{moving_name.strip(' \"')}|{target_name.strip(' \"')}|"
+            f"{axis.casefold()}"
+        )
+    match = re.fullmatch(
+        r"(?:resize|edit)\s+(?:the\s+)?part\s+(.+?)\s+"
+        r"(?:to|size)\s+(-?\d+(?:\.\d+)?)\s*[x×,]\s*"
+        r"(-?\d+(?:\.\d+)?)\s*[x×,]\s*(-?\d+(?:\.\d+)?)"
+        r"(?:\s+(?:inches|inch|units?))?",
+        normalized,
+        re.IGNORECASE,
+    )
+    if match:
+        name, *dimensions = match.groups()
+        return "resize_part", "|".join((name.strip(" \"'"), *dimensions))
+    match = re.fullmatch(
+        r"(?:group|combine)\s+(?:the\s+)?parts?\s+(.+?)\s+"
+        r"(?:and|with)\s+(?:the\s+)?(?:parts?\s+)?(.+)",
+        normalized,
+        re.IGNORECASE,
+    )
+    if match:
+        return "group_parts", "|".join(
+            value.strip(" \"'") for value in match.groups()
+        )
+    match = re.fullmatch(
+        r"ungroup\s+(?:the\s+)?part\s+(.+)",
+        normalized,
+        re.IGNORECASE,
+    )
+    if match:
+        return "ungroup_parts", match.group(1).strip(" \"'")
 
     if re.fullmatch(
         r"(?:what (?:am i|i['’]m|im) working on|"
@@ -710,6 +1074,8 @@ def parse_workspace_command(query: str) -> tuple[str, str] | None:
     if blueprint_match:
         subject = (blueprint_match.group(1) or "").strip()
         return "create", f"blueprint of {subject}" if subject else ""
+    if re.match(r"^make\s+sense\b", normalized, re.IGNORECASE):
+        return None
     item_match = re.fullmatch(
         r"(?:generate|create|make|design)\b"
         r"(?:(?:\s+(?:me|us|a|an|the|new|3d|design|model|item|object|project|of|for|called|named)))*"
@@ -720,7 +1086,7 @@ def parse_workspace_command(query: str) -> tuple[str, str] | None:
     if item_match:
         return "create", item_match.group(1).strip()
     add_match = re.fullmatch(
-        r"add\s+(?:a\s+)?(box|sphere|cylinder)(?:\s+part)?"
+        rf"add\s+(?:a\s+)?({_SHAPE_PATTERN})(?:\s+part)?"
         r"(?:\s+to\s+(?:my\s+|the\s+)?(?:current\s+|selected\s+)?"
         r"(?:3d\s+)?(?:design|project|hologram))?",
         normalized,
@@ -798,8 +1164,10 @@ def save_design(path: str | Path, design: dict[str, Any]) -> None:
 
 
 def _validate_part(part: Any) -> None:
-    if not isinstance(part, dict) or part.get("shape") not in PRIMITIVES:
-        raise ValueError("Parts must use a supported box, sphere, or cylinder shape.")
+    if not isinstance(part, dict) or part.get("shape") not in SUPPORTED_SHAPES:
+        raise ValueError(
+            f"Parts must use a supported shape: {', '.join(sorted(SUPPORTED_SHAPES))}."
+        )
     position = part.get("position")
     size = part.get("size")
     if (
@@ -811,12 +1179,14 @@ def _validate_part(part: Any) -> None:
         or any(value <= 0 or value > 1000 for value in size)
     ):
         raise ValueError("Parts need three finite position and size values.")
+    if part["shape"] == "mesh":
+        validate_mesh_geometry(part.get("vertices"), part.get("faces"))
 
 
 def add_part(path: str | Path, shape: str, name: str | None = None) -> dict[str, Any]:
     shape = shape.casefold()
     if shape not in PRIMITIVES:
-        raise ValueError("Choose a box, sphere, or cylinder part.")
+        raise ValueError(f"Choose a supported shape: {', '.join(sorted(PRIMITIVES))}.")
     design = load_design(path)
     part = {
         "name": _safe_name(name or f"{shape.title()} {len(design['parts']) + 1}"),
@@ -838,6 +1208,92 @@ def remove_part(path: str | Path, index: int) -> dict[str, Any]:
     removed = design["parts"].pop(index)
     save_design(path, design)
     return removed
+
+
+def _named_design_part(design: dict[str, Any], name: str) -> dict[str, Any]:
+    matches = [
+        part for part in design["parts"]
+        if str(part.get("name", "")).casefold() == name.strip().casefold()
+    ]
+    if len(matches) != 1:
+        raise ValueError(f"Could not identify one part named {name!r}.")
+    return matches[0]
+
+
+def align_parts(
+    path: str | Path,
+    moving_name: str,
+    target_name: str,
+    axis: str,
+) -> None:
+    if axis.casefold() not in {"x", "y", "z"}:
+        raise ValueError("Choose the X, Y, or Z axis for alignment.")
+    design = load_design(path)
+    moving_part = _named_design_part(design, moving_name)
+    target_part = _named_design_part(design, target_name)
+    moving_part["position"]["xyz".index(axis.casefold())] = target_part["position"][
+        "xyz".index(axis.casefold())
+    ]
+    save_design(path, design)
+
+
+def resize_part(
+    path: str | Path,
+    name: str,
+    size: list[float],
+) -> None:
+    if (
+        len(size) != 3
+        or any(
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or value <= 0
+            or value > 1000
+            for value in size
+        )
+    ):
+        raise ValueError("Part dimensions must be finite values from 0 to 1000 inches.")
+    design = load_design(path)
+    part = _named_design_part(design, name)
+    part["size"] = list(size)
+    save_design(path, design)
+
+
+def group_parts(path: str | Path, names: list[str]) -> str:
+    if len(names) < 2 or len({name.casefold() for name in names}) != len(names):
+        raise ValueError("Name at least two different parts to group.")
+    design = load_design(path)
+    parts = [_named_design_part(design, name) for name in names]
+    existing_ids = {
+        str(part.get("group_id"))
+        for part in design["parts"]
+        if part.get("group_id") is not None
+    }
+    group_id = "group-1"
+    suffix = 2
+    while group_id in existing_ids:
+        group_id = f"group-{suffix}"
+        suffix += 1
+    for part in parts:
+        part["group_id"] = group_id
+    save_design(path, design)
+    return group_id
+
+
+def ungroup_parts(path: str | Path, name: str) -> list[str]:
+    design = load_design(path)
+    part = _named_design_part(design, name)
+    group_id = part.get("group_id")
+    if group_id is None:
+        raise ValueError(f"{name!r} is not in a part group.")
+    ungrouped = []
+    for entry in design["parts"]:
+        if entry.get("group_id") == group_id:
+            ungrouped.append(str(entry["name"]))
+            entry.pop("group_id", None)
+    save_design(path, design)
+    return ungrouped
 
 
 def load_mesh(path: str | Path) -> list[tuple[tuple[float, float, float], ...]]:
@@ -1593,6 +2049,24 @@ def mesh_from_design(
         x, y, z = part["position"]
         width, depth, height = part["size"]
         width, depth, height = width / 2, depth / 2, height / 2
+        if part["shape"] == "mesh":
+            vertices, faces = validate_mesh_geometry(
+                part.get("vertices"),
+                part.get("faces"),
+            )
+            scaled_vertices = [
+                (
+                    x + vertex[0] * width,
+                    y + vertex[1] * depth,
+                    z + vertex[2] * height,
+                )
+                for vertex in vertices
+            ]
+            triangles.extend(
+                tuple(scaled_vertices[index] for index in face)
+                for face in faces
+            )
+            continue
         if part["shape"] == "box":
             vertices = [
                 (x - width, y - depth, z - height),
@@ -1633,7 +2107,101 @@ def mesh_from_design(
                         (rows[stack][side], rows[stack][next_side], rows[stack + 1][next_side]),
                         (rows[stack][side], rows[stack + 1][next_side], rows[stack + 1][side]),
                     ))
-        else:
+        elif part["shape"] == "cone":
+            sides = 24
+            lower = [
+                (
+                    x + width * math.cos(2 * math.pi * side / sides),
+                    y + depth * math.sin(2 * math.pi * side / sides),
+                    z - height,
+                )
+                for side in range(sides)
+            ]
+            apex = (x, y, z + height)
+            bottom_center = (x, y, z - height)
+            for side in range(sides):
+                next_side = (side + 1) % sides
+                triangles.extend((
+                    (lower[side], lower[next_side], apex),
+                    (bottom_center, lower[next_side], lower[side]),
+                ))
+        elif part["shape"] == "dome":
+            stacks = 8
+            sides = 24
+            rows = []
+            for stack in range(stacks):
+                latitude = math.pi * stack / (2 * stacks)
+                radius = math.cos(latitude)
+                row_z = z - height + 2 * height * stack / stacks
+                rows.append([
+                    (
+                        x + width * radius * math.cos(2 * math.pi * side / sides),
+                        y + depth * radius * math.sin(2 * math.pi * side / sides),
+                        row_z,
+                    )
+                    for side in range(sides)
+                ])
+            base_center = (x, y, z - height)
+            for side in range(sides):
+                next_side = (side + 1) % sides
+                triangles.append(
+                    (base_center, rows[0][side], rows[0][next_side])
+                )
+            for stack in range(stacks - 1):
+                for side in range(sides):
+                    next_side = (side + 1) % sides
+                    triangles.extend((
+                        (rows[stack][side], rows[stack][next_side], rows[stack + 1][next_side]),
+                        (rows[stack][side], rows[stack + 1][next_side], rows[stack + 1][side]),
+                    ))
+            apex = (x, y, z + height)
+            for side in range(sides):
+                next_side = (side + 1) % sides
+                triangles.append((rows[-1][side], rows[-1][next_side], apex))
+        elif part["shape"] == "torus":
+            major_segments = 24
+            minor_segments = 8
+            tube_radius = min(width, depth, height) / 3
+            major_x = max(width - tube_radius, 0)
+            major_y = max(depth - tube_radius, 0)
+            rows = []
+            for major in range(major_segments):
+                angle = 2 * math.pi * major / major_segments
+                row = []
+                for minor in range(minor_segments):
+                    cross_angle = 2 * math.pi * minor / minor_segments
+                    radial = tube_radius * math.cos(cross_angle)
+                    row.append((
+                        x + (major_x + radial) * math.cos(angle),
+                        y + (major_y + radial) * math.sin(angle),
+                        z + tube_radius * math.sin(cross_angle),
+                    ))
+                rows.append(row)
+            for major in range(major_segments):
+                next_major = (major + 1) % major_segments
+                for minor in range(minor_segments):
+                    next_minor = (minor + 1) % minor_segments
+                    triangles.extend((
+                        (rows[major][minor], rows[next_major][minor], rows[next_major][next_minor]),
+                        (rows[major][minor], rows[next_major][next_minor], rows[major][next_minor]),
+                    ))
+        elif part["shape"] == "wedge":
+            vertices = (
+                (x - width, y - depth, z - height),
+                (x + width, y - depth, z - height),
+                (x, y - depth, z + height),
+                (x - width, y + depth, z - height),
+                (x + width, y + depth, z - height),
+                (x, y + depth, z + height),
+            )
+            faces = (
+                (0, 1, 2), (3, 5, 4), (0, 3, 4), (0, 4, 1),
+                (0, 2, 5), (0, 5, 3), (1, 4, 5), (1, 5, 2),
+            )
+            triangles.extend(
+                tuple(vertices[index] for index in face) for face in faces
+            )
+        elif part["shape"] == "cylinder":
             sides = 16
             lower = []
             upper = []
@@ -1674,6 +2242,35 @@ def export_design_to_stl(path: str | Path, output_path: str | Path) -> Path:
         )
         content.extend(struct.pack("<12fH", *values, 0))
     destination.write_bytes(content)
+    return destination
+
+
+def export_design_to_obj(path: str | Path, output_path: str | Path) -> Path:
+    design = load_design(path)
+    triangles = mesh_from_design(design, normalize=False)
+    destination = Path(output_path).expanduser().resolve()
+    if destination.suffix.lower() != ".obj":
+        raise ValueError("OBJ exports must use the .obj extension.")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+
+    vertices = {}
+    lines = [f"o {_safe_name(design.get('name', destination.stem))}"]
+    for triangle in triangles:
+        face_indices = []
+        for vertex in triangle:
+            index = vertices.get(vertex)
+            if index is None:
+                index = len(vertices) + 1
+                vertices[vertex] = index
+                lines.append(
+                    "v " + " ".join(f"{coordinate:.9g}" for coordinate in vertex)
+                )
+            face_indices.append(str(index))
+        lines.append(f"f {' '.join(face_indices)}")
+
+    if not triangles:
+        raise ValueError("The 3D project does not contain any mesh triangles.")
+    destination.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return destination
 
 

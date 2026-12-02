@@ -38,14 +38,22 @@ you will decide whether a query is a 'query', 'action', 'general', 'realtime', '
 ***
 do not answer the query, just categorize it.
 ***
-respond with 'general (query)' if a can be answered by a LLM model ( conversational AI)
-respond with 'realtime (query)' if a query can not be answered by a LLM model, but requires real-time data or actions.
+Use 'general (query)' for ordinary conversation, questions, explanations,
+opinions, follow-ups, and ambiguous requests. Questions asking how or why are
+usually requests for explanation; direct requests to perform an action belong
+in the matching action category.
+Use 'realtime (query)' when the user explicitly asks for a web search or asks
+for information that clearly depends on current facts, such as today's weather,
+the latest news, or a current price. Do not search just because a topic is
+factual or contains words like 'research', 'current', or 'today'.
 respond with 'open (application name or website name)' if the query requires opening an application or website.
 respond with 'exit(application name or websitie name)' if the query requires closing the application.
 respond with 'play(song name)' if the query requires playing a song.
 respond with 'generate image(image prompt)' only when the user explicitly asks for an image or picture.
 respond with 'workspace create(item prompt)' when the user asks to generate, create, or make a 3D item.
-The words 'generate', 'create', and 'make' by themselves are item-generation commands, not image requests.
+Only route to workspace creation when the user clearly asks to create a 3D item,
+design, model, or project. The words 'make', 'create', and 'generate' in
+ordinary expressions or questions do not imply an action.
 For action categories, keep the command separate from its subject: remove request framing such as
 'please', 'can you', and 'for me', and do not repeat the command verb in the payload.
 Preserve meaningful subject details, but omit filler references such as 'that part of the code'.
@@ -53,6 +61,11 @@ Do not invent a missing subject, file path, project name, date, or time; leave t
 so the assistant can ask a follow-up question.
 Examples:
 - 'make me a small wooden stool' -> workspace create(small wooden stool)
+- 'can you make sense of this?' -> general (query)
+- 'what is research?' -> general (query)
+- 'what is Google?' -> general (query)
+- 'what is the latest news about this?' -> realtime (query)
+- 'search the web for the latest public report' -> realtime (query)
 - 'make an image of a glass house' -> generate image(glass house)
 - 'remind me to update that part of the code later' -> reminder (update code later)
 Voice workspace actions may open or close a project, create a folder, edit or transform the

@@ -1,4 +1,3 @@
-from googlesearch import search
 import os
 import re
 import datetime
@@ -6,6 +5,12 @@ import requests
 from json import load, dump
 from dotenv import load_dotenv
 from groq import Groq
+
+from backend.WebResearch import (
+    answer_from_sources,
+    format_sources,
+    search_web,
+)
 
 # 1. Load local .env if it exists
 load_dotenv()
@@ -42,20 +47,7 @@ except:
 
         # Function to preform a google search and format the results.
 def GoogleSearch(query):
-    results = list(search(query, advanced=True, num_results=5 ))
-    # Build a concise results string without start/end markers and without printing
-    parts = [f"Search results for: {query}"]
-    for i in results:
-        title = getattr(i, "title", str(i))
-        desc = getattr(i, "description", "")
-        parts.append(f"Title: {title}")
-        if desc:
-            parts.append(f"Description: {desc}")
-        parts.append("")
-
-
-    Answer = "\n".join(parts).strip()
-    return Answer
+    return format_sources(search_web(query))
 
 
 
@@ -133,41 +125,39 @@ def _chat_log_path():
     return os.environ.get("AIKO_CHAT_LOG", os.path.join("Data", "ChatLog.json"))
 
 
-def RealtimeSearchEngine(prompt, persist=True):
-    with open(_chat_log_path(), "r", encoding="utf-8") as file:
-        messages = load(file)
-    if not isinstance(messages, list):
-        raise ValueError(f"Chat history must contain a list: {_chat_log_path()}")
-    if not messages or messages[-1].get("role") != "user" or messages[-1].get("content") != prompt:
+def RealtimeSearchEngine(prompt, persist=True, chat_history=None):
+    if chat_history is None and persist:
+        chat_log_path = _chat_log_path()
+        try:
+            with open(chat_log_path, "r", encoding="utf-8") as file:
+                messages = load(file)
+        except FileNotFoundError:
+            messages = []
+        if not isinstance(messages, list):
+            raise ValueError(f"Chat history must contain a list: {chat_log_path}")
+    else:
+        messages = list(chat_history or [])
+
+    if (
+        not messages
+        or messages[-1].get("role") != "user"
+        or messages[-1].get("content") != prompt
+    ):
         messages.append({"role": "user", "content": prompt})
 
-    SystemChatBot.append({"role": "system", "content": GoogleSearch(prompt)})
-    try:
-        completion = client.chat.completions.create(
-            model=GROQ_CHAT_MODEL,
-            messages=SystemChatBot + [{"role": "system", "content": Information()}] + messages,
-            temperature=0.7,
-            max_tokens=2048,
-            top_p=1,
-            stream=True,
-            stop=None
-        )
-
-        answer = ""
-        for chunk in completion:
-            if chunk.choices[0].delta.content:
-                answer += chunk.choices[0].delta.content
-
-        answer = answer.strip().replace("</s>", "")
-        if not answer:
-            raise RuntimeError("The real-time search service returned an empty response.")
-        if persist:
-            messages.append({"role": "assistant", "content": answer})
-            with open(_chat_log_path(), "w", encoding="utf-8") as file:
-                dump(messages, file, indent=4)
-        return AnswerModifier(answer=answer)
-    finally:
-        SystemChatBot.pop()
+    sources = search_web(prompt)
+    answer = answer_from_sources(
+        prompt,
+        sources,
+        client,
+        GROQ_CHAT_MODEL,
+        conversation=messages,
+    )
+    if persist:
+        messages.append({"role": "assistant", "content": answer})
+        with open(_chat_log_path(), "w", encoding="utf-8") as file:
+            dump(messages, file, indent=4)
+    return AnswerModifier(answer=answer)
 
 
 # Main entry point of the program for interactive querying.

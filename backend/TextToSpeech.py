@@ -1,10 +1,8 @@
 import asyncio
-import base64
 import math
 import os
 import random
 import re
-import subprocess
 import tempfile
 import time
 from pathlib import Path
@@ -76,6 +74,39 @@ def _estimated_speech_duration_ms(text):
     return max(500, int(syllables / 3.6 * 1000) + pauses)
 
 
+def StopSpeechPlayback() -> None:
+    if pygame.mixer.get_init():
+        pygame.mixer.music.stop()
+
+
+def _prepare_speech_text(text):
+    def spell_currency(match):
+        amount = match.group(1).replace(",", "")
+        dollars, separator, cents = amount.partition(".")
+        cents = (cents + "00")[:2] if separator else "00"
+        parts = []
+        if int(dollars):
+            parts.append(
+                f"{int(dollars)} dollar{'s' if int(dollars) != 1 else ''}"
+            )
+        if int(cents):
+            parts.append(f"{int(cents)} cent{'s' if int(cents) != 1 else ''}")
+        return " and ".join(parts) or "zero dollars"
+
+    text = re.sub(
+        r"\$([0-9][0-9,]*(?:\.\d{1,2})?)(?![\d.])",
+        spell_currency,
+        text,
+    )
+    text = re.sub(r"(?<!\w)(\d+(?:\.\d+)?)\s*%", r"\1 percent", text)
+    text = re.sub(r"(?m)^\s*#{1,6}\s*", "", text)
+    text = re.sub(r"(?m)^\s*[*+-]\s+", "", text)
+    text = re.sub(r"[#@^&*()_+=`~!$%]", " ", text)
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r" *\n *", "\n", text)
+    return text.strip()
+
+
 def _level_reporter(callback):
     warning_logged = False
 
@@ -97,139 +128,9 @@ def _level_reporter(callback):
     return report
 
 
-def _speak_with_windows_mark(
-    text,
-    level_callback=None,
-    should_continue=lambda: True,
-):
-    report_level = _level_reporter(level_callback)
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(
-        dir=DATA_DIR, suffix=".progress", delete=False
-    ) as progress_file:
-        progress_path = Path(progress_file.name)
-    script = (
-        "$ErrorActionPreference = 'Stop'; "
-        "$progressPath = $env:AIKO_SPEECH_PROGRESS; "
-        "Add-Type -AssemblyName System.Runtime.WindowsRuntime; "
-        "$synthType = [Windows.Media.SpeechSynthesis.SpeechSynthesizer, "
-        "Windows.Media.SpeechSynthesis, ContentType = WindowsRuntime]; "
-        "$streamType = [Windows.Media.SpeechSynthesis.SpeechSynthesisStream, "
-        "Windows.Media.SpeechSynthesis, ContentType = WindowsRuntime]; "
-        "$sourceType = [Windows.Media.Core.MediaSource, Windows.Media.Core, "
-        "ContentType = WindowsRuntime]; "
-        "$playerType = [Windows.Media.Playback.MediaPlayer, Windows.Media, "
-        "ContentType = WindowsRuntime]; "
-        "$asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods("
-        "[System.Reflection.BindingFlags]'Public,Static') | "
-        "Where-Object { $_.Name -eq 'AsTask' -and $_.IsGenericMethodDefinition "
-        "-and $_.GetParameters().Count -eq 1 "
-        "-and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' } "
-        "| Select-Object -First 1).MakeGenericMethod($streamType); "
-        "$synth = [Activator]::CreateInstance($synthType); "
-        "$stream = $null; $player = $null; "
-        "try { "
-        "$voice = $synthType::AllVoices | Where-Object { $_.DisplayName -match '\\bMark\\b' } "
-        "| Select-Object -First 1; "
-        "if (-not $voice) { throw 'Windows voice Microsoft Mark is not installed.' }; "
-        "$synth.Voice = $voice; "
-        "$encodedText = [Console]::In.ReadToEnd(); "
-        "$text = [System.Text.Encoding]::UTF8.GetString("
-        "[Convert]::FromBase64String($encodedText)); "
-        "$operation = $synth.SynthesizeTextToStreamAsync($text); "
-        "$task = $asTask.Invoke($null, @($operation)); $task.Wait(); "
-        "$stream = $task.Result; "
-        "$player = [Activator]::CreateInstance($playerType); "
-        "$player.Source = $sourceType::CreateFromStream($stream, $stream.ContentType); "
-        "$player.Volume = 1.0; $player.Play(); "
-        "$started = $false; $timer = [Diagnostics.Stopwatch]::StartNew(); "
-        "while ($timer.Elapsed.TotalSeconds -lt 120) { "
-        "$state = [string]$player.PlaybackSession.PlaybackState; "
-        "if ($state -eq 'Playing') { $started = $true }; "
-        "if ($started -and $state -in @('None', 'Paused')) { break }; "
-        "$positionMs = [long]$player.PlaybackSession.Position.TotalMilliseconds; "
-        "$durationMs = 0; "
-        "try { $durationMs = [long]$player.PlaybackSession.NaturalDuration.TotalMilliseconds } catch {}; "
-        "[System.IO.File]::WriteAllText($progressPath, "
-        "($positionMs.ToString() + '|' + $durationMs.ToString())); "
-        "Start-Sleep -Milliseconds 50 "
-        "}; "
-        "if (-not $started) { throw 'Windows Mark voice playback did not start.' } "
-        "} finally { "
-        "if ($player) { $player.Dispose() }; "
-        "if ($stream) { $stream.Dispose() }; "
-        "$synth.Dispose() "
-        "}"
-    )
-    environment = os.environ.copy()
-    environment["AIKO_SPEECH_PROGRESS"] = str(progress_path)
-    process = None
-    try:
-        process = subprocess.Popen(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=environment,
-        )
-        try:
-            process.stdin.write(base64.b64encode(text.encode("utf-8")).decode("ascii"))
-            process.stdin.close()
-        except OSError:
-            process.wait(timeout=120)
-            stdout, stderr = process.communicate()
-            message = stderr.strip() or stdout.strip() or "Windows speech synthesis failed."
-            raise RuntimeError(message)
-
-        deadline = time.monotonic() + 120
-        while process.poll() is None:
-            if should_continue() is False:
-                process.terminate()
-                process.wait(timeout=2)
-                return False
-            if time.monotonic() >= deadline:
-                raise RuntimeError("Windows speech synthesis timed out after 120 seconds.")
-            try:
-                position_text, duration_text = progress_path.read_text(
-                    encoding="utf-8"
-                ).split("|", 1)
-                level = _speech_level(text, int(position_text), int(duration_text))
-                report_level(level)
-            except (OSError, ValueError):
-                report_level(0.0)
-            time.sleep(0.05)
-
-        stdout, stderr = process.communicate()
-        if process.returncode:
-            message = stderr.strip() or stdout.strip() or "Windows speech synthesis failed."
-            raise RuntimeError(message)
-    finally:
-        if process and process.poll() is None:
-            process.kill()
-            process.wait()
-        progress_path.unlink(missing_ok=True)
-        report_level(0.0)
-    return True
-
-
 def TTS(Text, func=lambda r=None: True, level_callback=None):
     report_level = _level_reporter(level_callback)
     try:
-        if os.name == "nt":
-            try:
-                if not _speak_with_windows_mark(str(Text), report_level, func):
-                    return True
-                return True
-            except Exception as windows_error:
-                print(
-                    f"[WARN] Windows Mark voice failed ({type(windows_error).__name__}); "
-                    "trying Edge TTS.",
-                    flush=True,
-                )
-
         try:
             asyncio.run(TextToAudioFile(Text))
         except Exception as edge_error:
@@ -237,6 +138,8 @@ def TTS(Text, func=lambda r=None: True, level_callback=None):
                 f"Edge TTS failed ({type(edge_error).__name__}): {edge_error}"
             ) from edge_error
 
+        if func() is False:
+            return True
         pygame.mixer.init()
         pygame.mixer.music.load(str(SPEECH_FILE))
         pygame.mixer.music.set_volume(1.0)
@@ -267,7 +170,7 @@ def TTS(Text, func=lambda r=None: True, level_callback=None):
 
 
 def TextToSpeech(Text, func=lambda r=None: True, level_callback=None):
-    text = str(Text)
+    text = _prepare_speech_text(str(Text))
     sentences = text.split(".")
     responses = [
         "The rest of the result has been printed to the chat screen, kindly check it out sir.",

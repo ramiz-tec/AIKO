@@ -19,3 +19,7 @@ services:
         sync: false
       - key: API_Token
         sync: false
+      - key: PushoverAppToken
+        sync: false
+      - key: PushoverUserKey
+        sync: false

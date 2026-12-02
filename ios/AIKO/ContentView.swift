@@ -2,6 +2,13 @@ import SwiftUI
 import UserNotifications
 import UIKit
 
+private enum AIKOTheme {
+    static let lime = Color(red: 0.65, green: 0.89, blue: 0.18)
+    static let cyan = Color(red: 0.18, green: 0.82, blue: 0.86)
+    static let midnight = Color(red: 0.015, green: 0.035, blue: 0.07)
+    static let panel = Color(red: 0.035, green: 0.09, blue: 0.14)
+}
+
 struct AIKOMessage: Identifiable {
     let id = UUID()
     let text: String
@@ -21,15 +28,28 @@ struct ContentView: View {
 
     var body: some View {
         NavigationStack {
-            TabView {
-                ChatTab(client: client, voice: voice, sessionID: sessionID)
-                    .tabItem { Label("Chat", systemImage: "bubble.left.and.bubble.right") }
-                ImagesTab(client: client)
-                    .tabItem { Label("Images", systemImage: "photo") }
-                RemindersTab(client: client)
-                    .tabItem { Label("Reminders", systemImage: "bell") }
+            ZStack {
+                LinearGradient(
+                    colors: [Color(red: 0.035, green: 0.13, blue: 0.18), AIKOTheme.midnight],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+                .ignoresSafeArea()
+
+                TabView {
+                    ChatTab(client: client, voice: voice, sessionID: sessionID)
+                        .tabItem { Label("Chat", systemImage: "bubble.left.and.bubble.right") }
+                    ImagesTab(client: client)
+                        .tabItem { Label("Images", systemImage: "photo") }
+                    RemindersTab(client: client)
+                        .tabItem { Label("Reminders", systemImage: "bell") }
+                }
+                .toolbarBackground(AIKOTheme.panel, for: .tabBar)
+                .toolbarBackground(.visible, for: .tabBar)
             }
-            .tint(Color(red: 0.65, green: 0.89, blue: 0.18))
+            .toolbarBackground(AIKOTheme.panel, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
+            .tint(AIKOTheme.lime)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
@@ -44,6 +64,7 @@ struct ContentView: View {
                 APISettingsView(serverURL: $serverURL, apiKey: $apiKey)
             }
         }
+        .preferredColorScheme(.dark)
     }
 }
 
@@ -81,6 +102,8 @@ private struct APISettingsView: View {
                     }
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(AIKOTheme.midnight)
             .navigationTitle("Connection")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -144,11 +167,26 @@ private struct ChatTab: View {
                         ForEach(messages) { message in
                             Text(message.text)
                                 .padding(12)
-                                .foregroundStyle(message.isUser ? .white : Color.primary)
+                                .foregroundStyle(
+                                    message.isUser
+                                        ? .white
+                                        : Color(red: 0.88, green: 0.96, blue: 0.99)
+                                )
                                 .background(
-                                    message.isUser ? Color.blue.opacity(0.82) : Color.gray.opacity(0.16)
+                                    message.isUser
+                                        ? Color(red: 0.07, green: 0.29, blue: 0.38).opacity(0.96)
+                                        : AIKOTheme.panel.opacity(0.94)
                                 )
                                 .clipShape(RoundedRectangle(cornerRadius: 14))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 14)
+                                        .stroke(
+                                            message.isUser
+                                                ? AIKOTheme.cyan.opacity(0.42)
+                                                : AIKOTheme.cyan.opacity(0.16),
+                                            lineWidth: 1
+                                        )
+                                )
                                 .frame(
                                     maxWidth: .infinity,
                                     alignment: message.isUser ? .trailing : .leading
@@ -258,8 +296,15 @@ private struct ImagesTab: View {
                 TextField("Describe an image", text: $prompt, axis: .vertical)
                     .textFieldStyle(.roundedBorder)
                 Button("Create") { generate() }
+                    .buttonStyle(.borderedProminent)
                     .disabled(isGenerating || client == nil || prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
+            .padding(10)
+            .background(AIKOTheme.panel.opacity(0.85), in: RoundedRectangle(cornerRadius: 14))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14)
+                    .stroke(AIKOTheme.cyan.opacity(0.2))
+            )
             if isGenerating { ProgressView("Generating images…") }
             if let errorMessage {
                 Text(errorMessage).font(.footnote).foregroundStyle(.red)
@@ -318,6 +363,7 @@ private struct RemindersTab: View {
                     TextField("What should AIKO remind you about?", text: $title)
                     DatePicker("Date and time", selection: $dueAt, in: Date()...)
                     Button(isSaving ? "Saving…" : "Save reminder") { save() }
+                        .buttonStyle(.borderedProminent)
                         .disabled(isSaving || client == nil || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
                 Section("Saved reminders") {
@@ -332,9 +378,12 @@ private struct RemindersTab: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
+                        .listRowBackground(AIKOTheme.panel.opacity(0.9))
                     }
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(AIKOTheme.midnight)
             if let errorMessage {
                 Text(errorMessage).font(.footnote).foregroundStyle(.red).padding()
             }

@@ -3,3 +3,6 @@ uvicorn[standard]
 groq
 python-dotenv
 requests
+googlesearch-python
+beautifulsoup4
+pypdf

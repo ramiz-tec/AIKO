@@ -12,14 +12,30 @@ Voice recognition availability depends on the iOS and Safari version.
 1. In Render, create a **Blueprint** from this GitHub repository. The
    `render.yaml` file creates a Python web service and persistent disk.
 2. In the service's **Environment** settings, add the secret values for
-   `AIKO_API_TOKEN`, `GroqApiKey`, `Account_ID`, and `API_Token`.
+   `AIKO_API_TOKEN`, `GroqApiKey`, `Account_ID`, and `API_Token`. To enable
+   iPhone push reminders, also add `PushoverAppToken` and `PushoverUserKey`.
    `AIKO_API_TOKEN` is a new random password for the AIKO app. `GroqApiKey`
    belongs to Groq; `Account_ID` and `API_Token` are Cloudflare Workers AI
    credentials. These are not Render account credentials.
-3. Deploy and wait for the service health check to pass.
-4. Open the Render service's HTTPS URL in iPhone Safari. Enter that URL and
+3. Install Pushover on the iPhone, create a Pushover application to obtain its
+   application token, and copy the Pushover user key from the account dashboard.
+   Enter both values only in Render's environment settings; do not commit them.
+4. Deploy and wait for the service health check to pass.
+5. Open the Render service's HTTPS URL in iPhone Safari. Enter that URL and
    `AIKO_API_TOKEN` when AIKO asks to connect.
-5. In Safari, use **Share → Add to Home Screen** to install the PWA.
+6. In Safari, use **Share → Add to Home Screen** to install the PWA.
+
+To sync reminders created in the Windows desktop app to the cloud scheduler,
+add these settings to the desktop `.env` file:
+
+```text
+AIKO_API_URL=https://your-render-service.onrender.com
+AIKO_API_TOKEN=the-same-AIKO_API_TOKEN-configured-on-Render
+```
+
+The Render service checks due reminders and sends Pushover notifications even
+when the desktop app and iPhone web app are closed. The desktop and web app
+must be able to reach the configured API when saving a reminder.
 
 Keep the provider keys on the server. Do not commit credentials or paste them
 into source files. The app keeps its API token in the current browser session;
@@ -33,8 +49,8 @@ Use Python 3.11 or newer. Install the server-only dependencies:
 pip install -r requirements-api.txt
 ```
 
-Set `AIKO_API_TOKEN`, `GroqApiKey`, `Account_ID`, and `API_Token` in the
-server environment, then run:
+Set `AIKO_API_TOKEN`, `GroqApiKey`, `Account_ID`, `API_Token`,
+`PushoverAppToken`, and `PushoverUserKey` in the server environment, then run:
 
 ```powershell
 uvicorn backend.api:app --host 127.0.0.1 --port 8000
@@ -48,10 +64,22 @@ browser context.
 
 - Chat history is held in the API process memory and resets when it restarts.
 - Reminder and generated-image files use the Render persistent disk.
-- Browser notifications are best-effort while AIKO is open. Reliable alerts
-  while iOS suspends the app require a push-notification service.
+- Browser notifications are best-effort while AIKO is open. Remote iPhone
+  alerts require Pushover credentials on the server.
 - This API is designed for a private, single-owner deployment, not public
   multi-user use.
+- Ask AIKO to search the web, look something up, research a topic, or provide a
+  public document URL for source-based research. AIKO also searches for
+  clearly time-sensitive questions, such as the latest news, today's weather,
+  or current prices. Casual conversation and stable general-knowledge questions
+  stay in chat. Search queries are sent to Google Search, and retrieved source
+  text is sent to Groq to prepare the answer.
+- Topic monitoring and its alerts run only in the Windows desktop app while it
+  is open; they are not synced to the API or iPhone. AIKO watches volatile
+  topics it recognizes in conversations, checks for new Google News headlines
+  every five minutes, and alerts on new results after an initial baseline.
+  Watches are stored locally in `Data/TopicWatches.json`, limited to 10 active
+  topics, and expire after 30 days.
 
 The SwiftUI source in `ios/AIKO` is an optional native-app prototype. Building
 that version still requires macOS and Xcode.
@@ -107,10 +135,13 @@ events; newly found stories are announced once. This requires an internet
 connection, and headlines may be delayed or filtered by the feed.
 
 AIKO greets you at startup and when the local time changes to morning,
-afternoon, or evening. With the microphone enabled, “stop,” “wait,” “shut up,”
-“hold on,” and “pause” interrupt AIKO's current speech. Other recognized
-phrases do not stop speech; AIKO keeps checking for those pause commands while
-speaking, even if it hears unrelated sound.
+afternoon, or evening. Say “stop,” “wait,” “hold on,” or “pause” to interrupt
+news or a normal spoken answer. Other recognized phrases do not stop speech.
+Desktop speech consistently uses the Edge neural voice selected by
+`AssistantVoice` in `.env`; for example, `AssistantVoice=en-CA-LiamNeural`.
+Changing this setting changes the voice without falling back to the robotic
+Windows voice. Spoken answers default to one to three sentences or a short
+list; ask for more detail when you want a fuller explanation.
 
 Reminder requests that say “later” without a more exact time are scheduled for
 one hour from now. For example, “remind me to update that part of the code
@@ -120,6 +151,11 @@ later” is saved as “update code.”
 spoken phrase as the search query. Combined requests such as “open Google, let
 me see what the weather looks like” go straight to a Google search for
 “weather,” without including the conversational filler.
+
+Ask AIKO questions such as “What did we discuss about the chair?” or “What was
+our last conversation?” to recall saved chats across conversation orbs. AIKO
+searches the local chat logs and sends matching excerpts to the configured
+Groq model to answer; the chat-log files themselves remain on this device.
 
 ### Optional hand tracking
 
@@ -205,19 +241,24 @@ workbench but are dimmed. Use **Shrink** or **Enlarge**, or the X/Y/Z rotation
 buttons, to edit the focused item. **Exit Focus** returns to the full workbench
 and saves its position, size, and rotation for the next time that file is
 opened. Newly added holograms are normalized to the first model's displayed
-size. **Add Part** and **Remove Part** edit primitive components only in
+size. **Add Part** and **Remove Part** edit components only in
 `.aiko3d` designs; imported OBJ/STL meshes remain unchanged. **Remove Selected
 Hologram** removes an item from the workbench without deleting its file.
 
 AIKO sends a 3D design prompt to Cohere (using `CohereApiKey` and the
 `CohereModel` setting in `.env`, defaulting to `command-a-03-2025`) and builds an
-editable `.aiko3d` model from its response. The model assembles objects from
-boxes, spheres, and cylinders, so this is AI-assisted primitive geometry rather
-than a detailed sculpted CAD mesh; results can still need editing. Generated
-parts are validated and limited to 32 components. Prompts are sent to Cohere.
-Editable designs support adding, removing, and moving
-primitive parts and exporting to STL. OBJ/STL imports are previewable but not
-editable part-by-part. EAGLE `.brd` files can
+editable `.aiko3d` model from its response. It assembles detailed, multi-part
+triangle meshes instead of representing the whole item with basic solids.
+Generated geometry is validated and bounded before it is saved; if Cohere
+returns malformed or primitive-only output, AIKO retries once with corrective
+instructions rather than silently saving generic solids. Meshes are low-poly
+and have no textures or materials, so visual quality still depends on Cohere's
+response and may need editing; this is not a high-resolution sculpting tool.
+Prompts are sent to Cohere. Editable designs support adding and removing
+primitive components, moving parts, and exporting to STL. Each generated
+`.aiko3d` project also has an `.obj` companion that can be opened or imported
+as a previewable mesh; the `.aiko3d` remains the editable source. OBJ/STL
+imports are previewable but not editable part-by-part. EAGLE `.brd` files can
 be previewed as colored PCB holograms with footprint pads, package outlines,
 and component-type colors and shapes. The `.brd` export does not embed full 3D
 component models or screen contents, so those colors and shapes are
@@ -231,24 +272,45 @@ local 3D workspace, export it from Tinkercad as `.obj` or `.stl` and import
 that file into AIKO.
 
 With the microphone enabled, workspace commands can open or close the workspace
-and projects, switch between 3D Designs and Circuits, create folders in the
-current folder, create 3D designs in the current 3D folder (switching from
-Circuits when needed), import a
-file by path, add a Tinkercad link by name and URL, edit parts,
-focus/shrink/enlarge/rotate holograms, snap or clear the workbench, remove a
-hologram, and export an editable design to STL. Examples:
-“open project bridge,” “create folder named Prototype Parts,” “rotate selected
-item around X axis by 30 degrees,” and “export as STL.” Ask “what am I working
-on?” to hear the current folder, workspace file tree, and loaded workbench
-holograms. Voice-created designs switch to the 3D workspace as needed and are
-added to the workbench automatically. Removing a workspace file moves it to the
-recoverable `.Trash` folder; closing a project only removes its preview from
-the workbench.
+and projects, switch between 3D Designs and Circuits, create folders and designs,
+import files, and add Tinkercad links. AIKO can rename, duplicate, move, reorder,
+or move files and folders to recoverable trash. On the workbench, it can focus,
+resize, rotate, move holograms by name or selection, reorder them, and snap two
+named holograms together as one movable assembly. Relative hologram moves default
+to 2 inches; a spoken distance overrides that amount. Editable `.aiko3d` parts
+can be moved or resized, aligned by their centers along an axis, and grouped or
+ungrouped without merging their geometry. Examples: “open project bridge,”
+“create folder named Prototype Parts,” “move hologram bridge left by 4 inches,”
+“combine hologram bridge with lamp,” “rename file bridge.aiko3d to tower,”
+“duplicate folder Parts to folder Archive,” “align part Arm with part Body on X
+axis,” and “group parts Arm and Body.” Ask “what am I working on?” to hear the
+current folder, workspace file tree, and loaded workbench holograms. Voice-created
+designs switch to the 3D workspace as needed and are added to the workbench
+automatically. Removing a workspace file or folder moves it to the recoverable
+`.Trash` folder; closing a project only removes its preview from the workbench.
 During an active AIKO conversation, AIKO reads the current workspace state and
 includes it with that chat request so relevant help can refer to the open
 project and workbench. This is on-demand only: AIKO does not continuously watch
 the screen, camera, or workspace, and the workspace snapshot is not added to the
 chat transcript.
+
+### Google Docs and Gmail
+
+AIKO can draft a document in Google Docs and open it in your browser, or show
+recent Gmail inbox messages when asked. It does not monitor the inbox in the
+background. To connect Google, enable the Gmail API and Google Docs API in a
+Google Cloud project, create an OAuth client for a desktop app,
+and place its JSON file at `Data/google-oauth-client.json`. The first Google
+Docs or Gmail request opens Google's sign-in and consent flow; the refresh
+token is stored locally in the ignored `Data/google-token.json` file. Override
+these paths with `AIKO_GOOGLE_OAUTH_CLIENT` and `AIKO_GOOGLE_TOKEN_FILE` if
+needed. Never put OAuth credentials or tokens in source control or chat.
+
+To send email, ask AIKO to send or compose one. It collects the recipient's
+email address, subject, and body one at a time, then reads all three back.
+Nothing is sent unless you explicitly confirm with “yes, send it”; “cancel
+email” cancels the draft. The email send API is not called before that
+confirmation. Gmail inbox access is read-only and on demand.
 
 Chat and voice requests mentioning an **image**/**picture**, or phrased **show
 me**, route to image generation. **Generate**, **create**, **make**, and

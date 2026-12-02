@@ -22,16 +22,18 @@ GetWorkspaceContext,
 ShowReminderNotification,
 AcknowledgeReminderNotification,
 UpdateBreakingNews,
+ShowTopicWatchNotification,
 )
 from backend.model import FirstLayerDMM
 from backend.RealtimeSearchEngine import RealtimeSearchEngine
+from backend.WebResearch import should_search_web
 from backend.Automation import (
     Automation, OpenApp, CloseApp, PlayYoutube, content,
     YouTubeSearch, System,
     GoogleSearch as GoogleSearchAuto,
 )
 from backend.SpeechToText import SpeechRecognition
-from backend.TextToSpeech import TextToSpeech
+from backend.TextToSpeech import StopSpeechPlayback, TextToSpeech
 from backend.ImageGeneration import GenerateImage, ExtractImagePrompt
 from backend import Workspace as WorkspaceFiles
 from backend.Reminders import (
@@ -42,8 +44,14 @@ from backend.Reminders import (
     SaveReminder,
     TakeDueReminders,
 )
+from backend.ReminderPush import sync_reminder_to_server
 from backend.Announcements import IsSpeechStopCommand, TimeOfDayGreeting
 from backend.News import FetchBreakingNews, GetUnannouncedBreakingNews
+from backend.TopicMonitoring import add_watch_from_message, poll_topic_watches
+from backend.ConversationMemory import (
+    extract_conversation_recall_query,
+    find_relevant_conversation_context,
+)
 from backend.DesktopControl import (
     click_control,
     close_current_tab,
@@ -57,9 +65,11 @@ from backend.IntentRouting import (
     parse_image_generation_request,
     parse_music_request,
 )
+from backend.TaskPlanner import build_task_fallback_context
 from backend.Music import PlaySpotifyLikedSongs
+from backend import GoogleServices
 from dotenv import dotenv_values
-from time import sleep
+from time import monotonic, sleep
 import threading
 import json
 import os
@@ -72,7 +82,7 @@ from json import load, dump
 import datetime
 import glob
 import re
-from backend.chatbot import ChatBot as BackendChatBot
+from backend.chatbot import ChatBot as BackendChatBot, GenerateDocumentDraft
 
 
 # Try to import the local realtime search engine module and helpers; continue gracefully if unavailable
@@ -95,7 +105,7 @@ DefaultMessage = f'''{Username} : Hello {AssistantName}, How are you?
 SupportedFunctions = [
     "open", "close", "play", "spotify", "system", "content",
     "google search", "youtube search", "generate image", "workspace",
-    "reminder",
+    "reminder", "google_service",
 ]
 
 
@@ -107,6 +117,8 @@ GroqAPIKEY = env_vars.get("GroqApiKey")
 DEBUG = False
 _speech_lock = threading.Lock()
 _speech_recognition_lock = threading.Lock()
+_speech_control_listening = threading.Event()
+_speech_stopped = threading.Event()
 _active_reminder_lock = threading.Lock()
 _active_reminder = None
 _reminder_acknowledged = threading.Event()
@@ -282,15 +294,37 @@ def RealTimeInformation():
     return data
 
 
-def ChatBot(Query, retry_count=0, max_retries=3):
+def ChatBot(
+    Query,
+    retry_count=0,
+    max_retries=3,
+    task_context=None,
+    conversation_context=None,
+):
     """Wrapper to use the backend ChatBot."""
     workspace_context = GetWorkspaceContext()
+    context = {"workspace_context": workspace_context}
+    if task_context:
+        context["task_context"] = task_context
+    if conversation_context:
+        context["conversation_context"] = conversation_context
     return BackendChatBot(
         Query,
         retry_count,
         max_retries,
-        workspace_context=workspace_context,
+        **context,
     )
+
+
+def _create_google_document(topic):
+    title = GoogleServices.document_title(topic)
+    body = GenerateDocumentDraft(
+        f"Create a polished document about the following request:\n{topic}"
+    )
+    _document_id, url = GoogleServices.create_google_document(title, body)
+    return f"Created and opened “{title}” in Google Docs: {url}"
+
+
 def InitalExecution():
     SetMicrophoneStatus("False")
     active_chat = GetActiveChatLogPath()
@@ -429,6 +463,20 @@ def _classify_query(query):
     if google_search_request and re.search(r"\bgoogle\b", normalized, re.I):
         search_subject = _google_search_subject(google_search_request.group(1))
         return f"google search {search_subject}" if search_subject else "open google"
+
+    google_doc_request = GoogleServices.parse_google_request(normalized)
+    if (
+        google_doc_request
+        and google_doc_request[0] == "document"
+        and re.search(
+            r"\bin\s+(?:(?:a|an|the)\s+)?google\s+(?:docs?|documents?)$",
+            normalized,
+            re.IGNORECASE,
+        )
+    ):
+        action, payload = google_doc_request
+        return f"google_service {action} {payload}".strip()
+
     workspace_request = WorkspaceFiles.parse_workspace_command(normalized)
     if workspace_request:
         action, payload = workspace_request
@@ -437,6 +485,10 @@ def _classify_query(query):
     if desktop_request:
         action, payload = desktop_request
         return f"desktop {action} {payload}".strip()
+    google_request = GoogleServices.parse_google_request(normalized)
+    if google_request:
+        action, payload = google_request
+        return f"google_service {action} {payload}".strip()
     image_prompt = parse_image_generation_request(normalized)
     if image_prompt is not None:
         return f"generate image({image_prompt})"
@@ -567,18 +619,6 @@ def _classify_query(query):
         ).strip(" \t\r\n.,!?")
         return f"play {play_query}"
 
-    if re.search(r"\bgoogle\b|\bsearch\s+for\b", lowered):
-        google_query = re.sub(
-            r"\s+(?:on|using)\s+google\s*[?.!]*$",
-            "",
-            normalized,
-            flags=re.IGNORECASE,
-        )
-        search_subject = _google_search_subject(google_query)
-        if search_subject:
-            return f"google search {search_subject}"
-        return "open google"
-
     direct_commands = (
         ("open ", "open"),
         ("close ", "close"),
@@ -596,10 +636,12 @@ def _classify_query(query):
             payload = normalized[len(prefix):].strip()
             return f"{intent}({payload})" if intent == "generate image" else f"{intent} {payload}"
 
+    if should_search_web(normalized):
+        return f"realtime {normalized}"
+
     realtime_terms = (
         "weather", "forecast", "temperature", "latest news", "current news",
         "stock price", "today's", "today ", "right now", "current ",
-        "search for ", "look up ",
     )
     if any(term in lowered for term in realtime_terms):
         return f"realtime {normalized}"
@@ -617,7 +659,7 @@ def _classify_query(query):
     for candidate in candidates:
         if candidate.startswith("(") or candidate.lower() in {"unknown", "(unknown)", "(error)"}:
             continue
-        if re.match(r"^(general|realtime|generate image|workspace|spotify|open|close|play|system|content|google search|youtube search|reminder|exit)\b", candidate, re.I):
+        if re.match(r"^(general|realtime|generate image|workspace|spotify|google_service|open|close|play|system|content|google search|youtube search|reminder|exit)\b", candidate, re.I):
             return candidate
     print(f"[ERROR] Intent classifier returned no usable intent for query: {original}")
     return f"general {original}"
@@ -648,7 +690,13 @@ def _speech_response(answer):
     code_lines = sum(bool(code_line.search(line)) for line in lines)
     if len(lines) >= 3 and code_lines >= 3 and code_lines / len(lines) >= 0.35:
         return "I've shared the full code in the chat. Please take a look there."
-    return answer
+    speech_answer = re.split(
+        r"\n\s*Sources:\s*",
+        answer,
+        maxsplit=1,
+        flags=re.IGNORECASE,
+    )[0]
+    return re.sub(r"\[\d+\]", "", speech_answer).strip()
 
 
 def _acknowledge_active_reminder(reminder_id):
@@ -683,17 +731,15 @@ def _start_reminder_expiry(reminder_id, timeout=2.0):
     return expiry_timer
 
 
-def _listen_for_speech_controls(stop_listening, speech_stopped, reminder_id):
+def _listen_for_speech_controls(stop_listening, speech_stopped):
     while not stop_listening.is_set() and not speech_stopped.is_set():
-        if GetMicrophoneStatus().strip() != "True":
-            stop_listening.wait(0.1)
-            continue
         try:
             with _speech_recognition_lock:
                 phrase = SpeechRecognition(
                     timeout=1,
                     phrase_time_limit=2,
                     update_status=False,
+                    pause_threshold=0.8,
                 )
         except Exception as error:
             print(f"[ERROR] Speech-control listening failed: {error}")
@@ -703,21 +749,20 @@ def _listen_for_speech_controls(stop_listening, speech_stopped, reminder_id):
             continue
         if IsSpeechStopCommand(phrase):
             speech_stopped.set()
-            SetAssistantStatus("Speech stopped.")
+            StopSpeechPlayback()
             return
-        if (
-            reminder_id
-            and IsReminderAcknowledgement(phrase)
-            and _acknowledge_active_reminder(reminder_id)
-        ):
-            speech_stopped.set()
-            return
+
+
+def _ready_status():
+    return (
+        "Listening..."
+        if GetMicrophoneStatus().strip() == "True"
+        else "Available..."
+    )
 
 
 def _speak_text(text, reminder_id=None):
-    speech_stopped = threading.Event()
     stop_listening = threading.Event()
-    listener = None
     if reminder_id is None:
         with _active_reminder_lock:
             reminder_id = (
@@ -726,21 +771,26 @@ def _speak_text(text, reminder_id=None):
                 else None
             )
     with _speech_lock:
-        if GetMicrophoneStatus().strip() == "True":
-            listener = threading.Thread(
-                target=_listen_for_speech_controls,
-                args=(stop_listening, speech_stopped, reminder_id),
-                daemon=True,
-            )
-            listener.start()
+        _speech_stopped.clear()
+        _speech_control_listening.set()
         try:
+            SetAssistantStatus("Answering...")
+            threading.Thread(
+                target=_listen_for_speech_controls,
+                args=(stop_listening, _speech_stopped),
+                daemon=True,
+            ).start()
             TextToSpeech(
                 text,
-                func=lambda _result=None: not speech_stopped.is_set(),
+                func=lambda _result=None: not _speech_stopped.is_set(),
                 level_callback=SetSpeechLevel,
             )
         finally:
             stop_listening.set()
+            try:
+                SetAssistantStatus(_ready_status())
+            finally:
+                _speech_control_listening.clear()
 
 
 def MainExecution(Query):
@@ -771,12 +821,46 @@ def MainExecution(Query):
                     active_chat, query, "reminder acknowledgement"
                 )
                 ActivateConversation(active_chat)
-                SetAssistantStatus("Reminder acknowledged.")
+                SetAssistantStatus(_ready_status())
                 return
-        decision = _classify_query(query)
-        intent = intent_from_decision(decision)
+        pending_email_reply = GoogleServices.email_draft_flow.is_pending()
+        pending_document_topic = GoogleServices.document_draft_flow.is_pending()
+        if pending_email_reply or pending_document_topic:
+            recall_query = None
+            conversation_context = None
+            decision = (
+                "google_service email_reply"
+                if pending_email_reply
+                else "google_service document_reply"
+            )
+            intent = "google_service"
+        else:
+            recall_query = extract_conversation_recall_query(query)
+            conversation_context = (
+                find_relevant_conversation_context(recall_query)
+                if recall_query is not None
+                else None
+            )
+        if not pending_email_reply and not pending_document_topic:
+            if recall_query is not None:
+                decision = f"general {query}"
+                intent = "general"
+            else:
+                decision = _classify_query(query)
+                intent = intent_from_decision(decision)
+                if intent != "google_service" and should_search_web(query):
+                    decision = f"realtime {query}"
+                    intent = "realtime"
+                elif intent == "realtime":
+                    decision = f"general {query}"
+                    intent = "general"
         print(f"[DEBUG] Intent: {decision}")
         answer = ""
+        task_fallback_context = (
+            build_task_fallback_context(query)
+            if intent == "general" and recall_query is None
+            else None
+        )
         handled_by_chat_service = intent in {"general", "realtime"}
 
         if intent == "choose":
@@ -796,7 +880,7 @@ def MainExecution(Query):
             else:
                 append_to_chatlogs("user", query)
                 user_logged = True
-                SetAssistantStatus("Generating Image...")
+                SetAssistantStatus("Processing...")
                 image_paths = GenerateImage(image_prompt)
                 QueueImageGallery(image_prompt, image_paths)
                 answer = (
@@ -816,17 +900,30 @@ def MainExecution(Query):
                 due_label = datetime.datetime.fromisoformat(
                     saved_reminder["due_at"]
                 ).strftime("%A, %B %d at %I:%M %p")
-                answer = f"I'll remind you about {reminder_title} on {due_label}."
+                try:
+                    synced_to_cloud = sync_reminder_to_server(saved_reminder)
+                except RuntimeError as error:
+                    answer = (
+                        f"I saved that reminder on this device for {due_label}, "
+                        f"but couldn't sync it for iPhone delivery: {error}"
+                    )
+                else:
+                    answer = (
+                        f"I'll remind you about {reminder_title} on {due_label}."
+                        if synced_to_cloud
+                        else (
+                            f"I saved that reminder on this device for {due_label}. "
+                            "To get an iPhone notification even when AIKO is closed, "
+                            "configure AIKO_API_URL and AIKO_API_TOKEN in the "
+                            "desktop .env file."
+                        )
+                    )
         elif intent == "desktop":
             action, _, payload = _intent_payload(decision, "desktop").partition(" ")
             append_to_chatlogs("user", query)
             user_logged = True
             SetAssistantStatus(
-                "Reading screen once..."
-                if action == "screen"
-                else "Describing selected image..."
-                if action == "image"
-                else "Controlling desktop..."
+                "Processing..."
             )
             if action == "screen":
                 local_vision_response = True
@@ -845,11 +942,58 @@ def MainExecution(Query):
                 answer = click_control(payload)
             else:
                 raise ValueError(f"Unsupported desktop action: {action}.")
+        elif intent == "google_service":
+            action, _, payload = _intent_payload(
+                decision, "google_service"
+            ).partition(" ")
+            append_to_chatlogs("user", query)
+            user_logged = True
+            SetAssistantStatus("Processing...")
+            if action == "email_compose":
+                answer = GoogleServices.email_draft_flow.begin()
+            elif action == "email_reply":
+                answer = GoogleServices.email_draft_flow.handle_reply(query)
+            elif action == "email_inbox":
+                emails = GoogleServices.read_recent_emails(limit=5)
+                if not emails:
+                    answer = "Your Gmail inbox has no messages."
+                else:
+                    email_summaries = []
+                    for index, email in enumerate(emails, start=1):
+                        preview = re.sub(r"\s+", " ", email["body"]).strip()
+                        if len(preview) > 320:
+                            preview = preview[:317].rstrip() + "..."
+                        email_summaries.append(
+                            f"{index}. From: {email['from']}\n"
+                            f"Subject: {email['subject']}\n"
+                            f"Date: {email['date']}\n"
+                            f"Preview: {preview or '(empty message)'}"
+                        )
+                    answer = "Here are your newest inbox messages:\n\n" + (
+                        "\n\n".join(email_summaries)
+                    )
+            elif action == "document":
+                topic = GoogleServices.document_draft_flow.begin(payload)
+                answer = (
+                    "What should the Google Doc cover?"
+                    if topic is None
+                    else _create_google_document(topic)
+                )
+            elif action == "document_reply":
+                topic = GoogleServices.document_draft_flow.handle_reply(query)
+                if topic is None:
+                    answer = "Canceled the document draft."
+                elif not topic:
+                    answer = "What should the Google Doc cover?"
+                else:
+                    answer = _create_google_document(topic)
+            else:
+                raise ValueError(f"Unsupported Google action: {action}.")
         elif intent == "workspace":
             action, _, payload = _intent_payload(decision, "workspace").partition(" ")
             append_to_chatlogs("user", query)
             user_logged = True
-            SetAssistantStatus("Updating workspace...")
+            SetAssistantStatus("Processing...")
             if action == "create":
                 if not payload:
                     answer = "What would you like me to create as a 3D project?"
@@ -865,7 +1009,7 @@ def MainExecution(Query):
         elif intent == "spotify":
             append_to_chatlogs("user", query)
             user_logged = True
-            SetAssistantStatus("Opening Spotify...")
+            SetAssistantStatus("Processing...")
             PlaySpotifyLikedSongs()
             answer = "Opening your Spotify Liked Songs."
         elif (
@@ -894,7 +1038,7 @@ def MainExecution(Query):
                 raise ValueError(f"Please specify what to {intent}.")
             append_to_chatlogs("user", query)
             user_logged = True
-            SetAssistantStatus("Executing Task...")
+            SetAssistantStatus("Processing...")
             if intent == "open":
                 if payload.strip().lower() in {"google", "google.com"}:
                     GoogleSearchAuto("")
@@ -932,22 +1076,50 @@ def MainExecution(Query):
             MicButtonClosed()
         elif intent == "realtime":
             search_query = _intent_payload(decision, "realtime") or query
-            SetAssistantStatus("Searching...")
+            SetAssistantStatus("Processing...")
             answer = RealtimeSearchEngine(QueryModifier(search_query))
         else:
-            answer = ChatBot(QueryModifier(_intent_payload(decision, "general") or query))
+            chat_query = QueryModifier(_intent_payload(decision, "general") or query)
+            if recall_query is not None and conversation_context:
+                answer = ChatBot(
+                    chat_query,
+                    conversation_context=conversation_context,
+                )
+            elif recall_query is not None:
+                append_to_chatlogs("user", query)
+                user_logged = True
+                handled_by_chat_service = False
+                answer = (
+                    "I couldn't find a matching conversation in your saved orb history."
+                )
+            elif task_fallback_context:
+                answer = ChatBot(
+                    chat_query,
+                    task_context=task_fallback_context,
+                )
+            else:
+                answer = ChatBot(chat_query)
 
         if not answer:
             raise RuntimeError(f"{intent} completed without returning a response.")
         if not handled_by_chat_service:
             append_to_chatlogs("assistant", str(answer))
             assistant_logged = True
-        UpdateConversationOrbCategory(active_chat, query, intent)
+        orb_category = UpdateConversationOrbCategory(active_chat, query, intent)
+        if orb_category == "search" and recall_query is None:
+            watch_result = add_watch_from_message(query)
+            if watch_result["status"] == "capacity":
+                ShowTopicWatchNotification(
+                    "Topic watch limit reached",
+                    "AIKO already has 10 active topic watches. "
+                    "Existing watches expire after 30 days.",
+                    is_error=True,
+                )
         ActivateConversation(active_chat)
         print(f"[DEBUG] Assistant response: {answer}")
         SetAssistantStatus("Answering...")
         if local_vision_response:
-            SetAssistantStatus("Description shown in chat (kept local).")
+            SetAssistantStatus("Available...")
             return
         try:
             _speak_text(_speech_response(str(answer)))
@@ -992,14 +1164,21 @@ def FirstThread():
     """Listen while enabled, then route each recognized query through its intent handler."""
     try:
         while True:
+            if _speech_control_listening.is_set():
+                sleep(0.1)
+                continue
             if GetMicrophoneStatus().strip() != "True":
                 SetAssistantStatus("Available...")
                 sleep(0.2)
                 continue
-            SetAssistantStatus("Opening microphone...")
+            SetAssistantStatus("Listening...")
             try:
                 with _speech_recognition_lock:
                     Query = SpeechRecognition()
+                if _speech_control_listening.is_set():
+                    if Query and IsSpeechStopCommand(Query):
+                        _speech_stopped.set()
+                    continue
                 if GetAssistantStatus().startswith("Microphone unavailable:"):
                     while GetMicrophoneStatus().strip() == "True":
                         sleep(0.2)
@@ -1057,7 +1236,7 @@ def ReminderThread():
             ShowReminderNotification(reminder)
             expiry_timer = _start_reminder_expiry(reminder_id)
             try:
-                SetAssistantStatus("Reminder...")
+                SetAssistantStatus("Processing...")
                 _speak_text(f"Reminder: {title}.", reminder_id)
             except Exception as speech_error:
                 print(f"[ERROR] Could not speak reminder '{title}': {speech_error}")
@@ -1111,6 +1290,39 @@ def NewsAndGreetingThread():
                     _speak_text(f"Major breaking news. {headlines}.")
                 next_news_check = now.timestamp() + 300
         sleep(20)
+
+
+def TopicMonitoringThread():
+    """Poll locally stored volatile-topic watches and alert on new headlines."""
+    previous_error = None
+    next_poll = monotonic()
+    while True:
+        next_poll = max(next_poll, monotonic())
+        try:
+            notifications, errors = poll_topic_watches()
+        except (OSError, RuntimeError, ValueError) as error:
+            errors = [str(error)]
+            notifications = []
+
+        if errors:
+            error_message = "\n".join(errors[:3])
+            if error_message != previous_error:
+                ShowTopicWatchNotification(
+                    "Topic monitoring unavailable",
+                    error_message,
+                    is_error=True,
+                )
+                previous_error = error_message
+        else:
+            previous_error = None
+
+        for update in notifications:
+            ShowTopicWatchNotification(
+                f"New updates: {update['topic']}",
+                update["titles"],
+            )
+        next_poll += 300
+        sleep(max(0, next_poll - monotonic()))
 
 
 def InitializeAIKO():
@@ -1301,6 +1513,11 @@ if __name__ == "__main__":
         daemon=True,
     )
     announcements_thread.start()
+    topic_monitor_thread = threading.Thread(
+        target=TopicMonitoringThread,
+        daemon=True,
+    )
+    topic_monitor_thread.start()
     thread2 = threading.Thread(target=FirstThread, daemon=True)
     thread2.start()
     SecondThread()

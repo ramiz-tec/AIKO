@@ -17,6 +17,7 @@ from backend.HandTracking import (
 )
 from backend.SoundTrigger import DoubleSoundTriggerWorker
 from backend.Reminders import ListReminders
+from backend.WebResearch import should_search_web
 from backend import Workspace as WorkspaceFiles
 from PyQt5.QtGui import QDesktopServices
 from dotenv import dotenv_values
@@ -164,6 +165,17 @@ def ShowReminderNotification(reminder):
                _pending_reminder_notification = reminder
 
 
+def ShowTopicWatchNotification(title, message, is_error=False):
+     notification = (str(title), str(message), bool(is_error))
+     with _notification_state_lock:
+          if _notification_bridge_ready:
+               _image_selection_bridge.topic_watch_notification_requested.emit(
+                    notification
+               )
+          else:
+               _pending_topic_watch_notifications.append(notification)
+
+
 def AcknowledgeReminderNotification(reminder_id):
      global _pending_reminder_notification
      with _notification_state_lock:
@@ -193,6 +205,7 @@ class ImageSelectionBridge(QObject):
      reminder_notification_requested = pyqtSignal(object)
      reminder_acknowledged = pyqtSignal(str)
      breaking_news_updated = pyqtSignal(object)
+     topic_watch_notification_requested = pyqtSignal(object)
 
 
 _image_selection_bridge = ImageSelectionBridge()
@@ -201,6 +214,7 @@ _workspace_bridge_connected = False
 _notification_state_lock = Lock()
 _notification_bridge_ready = False
 _pending_reminder_notification = None
+_pending_topic_watch_notifications = []
 _pending_news_update = ([], "")
 _HAND_PINCH_THRESHOLD = 0.18
 _HAND_PINCH_RELEASE_THRESHOLD = 0.25
@@ -553,7 +567,7 @@ def _classify_query_category(query, intent=None):
           return "design"
      if intent == "reminder":
           return "schedule"
-     if intent in {"realtime", "google search"}:
+     if intent in {"realtime", "google", "google search"}:
           return "search"
 
      query = str(query).lower()
@@ -581,7 +595,7 @@ def _classify_query_category(query, intent=None):
                query,
           ))),
           "search": int(bool(re.search(
-               r"\b(google search|search google|google for|search for|look up|google)\b",
+               r"\b(google search|search google|google for|search for|look up)\b",
                query,
           ))),
      }
@@ -589,16 +603,23 @@ def _classify_query_category(query, intent=None):
 
 
 def UpdateConversationOrbCategory(conversation_path, query, intent=None):
-     category = _classify_query_category(query, intent)
+     with open(conversation_path, "r", encoding="utf-8") as file:
+          messages = json.load(file)
+     if not isinstance(messages, list):
+          raise ValueError(f"Chat history must contain a list: {conversation_path}")
+     category = _classify_conversation(messages)
+     _save_conversation_category(conversation_path, category)
+     return category
+
+
+def _save_conversation_category(conversation_path, category):
      if category not in ORB_CATEGORIES:
           raise ValueError(f"Unknown conversation orb category: {category}")
-
      category_path = f"{conversation_path}.category"
      temporary_path = f"{category_path}.tmp"
      with open(temporary_path, "w", encoding="utf-8") as file:
           file.write(category)
      os.replace(temporary_path, category_path)
-     return category
 
 
 def _classify_conversation(messages):
@@ -606,28 +627,11 @@ def _classify_conversation(messages):
      for message in messages:
           if not isinstance(message, dict) or message.get("role") != "user":
                continue
-          query = str(message.get("content", "")).lower()
-          if _is_image_related_query(query):
-               scores["design"] += 1
-               continue
-          if re.search(
-               r"\b(?:generate|create|make|draw|design|render|paint)\s+"
-               r"(?:(?:me)\s+)?(?:(?:an?|the)\s+)?"
-               r"(?:image|iamge|picture|photo|photograph|illustration|artwork|art)\b"
-               r"|\bmake\s+(?:me\s+)?a\s+"
-               r"|\bimage generation\b",
-               query,
-          ):
-               scores["design"] += 1
-               continue
-          if re.search(r"\b(relationship|dating|date|partner|girlfriend|boyfriend|spouse|marriage|married|breakup|break up|love life|couple)\b", query):
-               scores["relationship"] += 1
-          if re.search(r"\b(design|wireframe|prototype|mockup|mock-up|ui|ux|layout|visual identity|brand identity|design plan)\b", query):
-               scores["design"] += 1
-          if re.search(r"\b(schedule|calendar|appointment|meeting|reminder|event|itinerary|agenda|time slot|plan my (?:day|week|month)|plan (?:an? )?(?:event|trip|weekend))\b", query):
-               scores["schedule"] += 1
-          if re.search(r"\b(google search|search google|google for|search for|look up|google)\b", query):
-               scores["search"] += 1
+          query = str(message.get("content", ""))
+          intent = "realtime" if should_search_web(query) else None
+          category = _classify_query_category(query, intent)
+          if category != "conversation":
+               scores[category] += 1
      return max(scores, key=lambda category: scores[category]) if any(scores.values()) else "conversation"
 
 
@@ -644,13 +648,14 @@ def _load_conversations():
                if isinstance(entry, dict) and entry.get("role") == "user"
           ]
           category = _classify_conversation(entries)
+          category_path = f"{path}.category"
           try:
-               with open(f"{path}.category", "r", encoding="utf-8") as file:
+               with open(category_path, "r", encoding="utf-8") as file:
                     saved_category = file.read().strip()
-               if saved_category in ORB_CATEGORIES:
-                    category = saved_category
           except FileNotFoundError:
-               pass
+               saved_category = None
+          if saved_category != category:
+               _save_conversation_category(path, category)
           title = next((message for message in user_messages if message), "New conversation")
           words = re.findall(r"[a-zA-Z0-9']{3,}", " ".join(user_messages).lower())
           stop_words = {
@@ -2668,12 +2673,19 @@ class ConversationMapScreen(QWidget):
 
      def refresh_status(self):
           listening = GetMicrophoneStatus().strip() == "True"
-          self.input_device_combo.setEnabled(not listening)
           with open(TempDirectoryPath("Status.data"), "r", encoding="utf-8") as file:
                assistant_status = file.read().strip()
           self.status_label.setText(assistant_status)
-          self.canvas.set_responding(assistant_status == "Answering...")
-          self.mic_button.setText("" if listening else "MIC OFF")
+          self.canvas.set_responding(assistant_status.startswith("Answering..."))
+          pause_only = (
+               not listening
+               and assistant_status == "Answering..."
+          )
+          self.input_device_combo.setEnabled(not listening and not pause_only)
+          if listening:
+               self.mic_button.setText("")
+          else:
+               self.mic_button.setText("MIC OFF")
           if listening:
                if self.mic_movie.state() != QMovie.Running:
                     self.mic_movie.start()
@@ -2689,7 +2701,7 @@ class ConversationMapScreen(QWidget):
                          border: 2px solid #777; border-radius: 12px;
                     }
                     QPushButton:hover { border-color: white; }
-               """)
+                    """)
 
      def update_mic_icon(self, _frame=None):
           if GetMicrophoneStatus().strip() == "True":
@@ -4111,17 +4123,29 @@ class WorkspaceScreen(QWidget):
           assistant_status = GetAssistantStatus().strip() or "Available..."
           microphone_enabled = GetMicrophoneStatus().strip() == "True"
           self.assistant_status_panel.aiko_core.set_responding(
-               assistant_status == "Answering..."
+               assistant_status.startswith("Answering...")
           )
           self.assistant_status_panel.assistant_status_label.setText(
                assistant_status
           )
-          self.assistant_status_panel.microphone_status_label.setText(
-               "MIC ON" if microphone_enabled else "MIC OFF"
+          pause_only = (
+               not microphone_enabled
+               and assistant_status == "Answering..."
           )
-          microphone_color = "#15584d" if microphone_enabled else "#39464b"
+          if microphone_enabled:
+               microphone_label = "MIC ON"
+          else:
+               microphone_label = "MIC OFF"
+          self.assistant_status_panel.microphone_status_label.setText(
+               microphone_label
+          )
+          microphone_color = (
+               "#15584d"
+               if microphone_enabled
+               else "#39464b"
+          )
           self.assistant_status_panel.microphone_status_label.setStyleSheet(
-               "color: #d7e5e9; "
+               "color: #bdfcff; "
                f"background: {microphone_color}; "
                "border: none; border-radius: 8px; padding: 4px 7px; "
                "font-size: 9px; font-weight: bold;"
@@ -4271,6 +4295,7 @@ class WorkspaceScreen(QWidget):
           path = Path(path).resolve()
           try:
                saved_transform = WorkspaceFiles.load_workbench_transform(path)
+               saved_order = WorkspaceFiles.load_workbench_order()
           except (OSError, ValueError) as error:
                self.status_label.setText(
                     f"Could not restore hologram edits: {error}"
@@ -4310,7 +4335,17 @@ class WorkspaceScreen(QWidget):
           elif self._workbench_items:
                self._place_new_workbench_item(item)
           self._workbench_items.append(item)
-          self.viewer.selected_workbench_item = len(self._workbench_items) - 1
+          order_index = {
+               saved_path: index for index, saved_path in enumerate(saved_order)
+          }
+          self._workbench_items.sort(
+               key=lambda entry: order_index.get(entry["path"], len(order_index))
+          )
+          self.viewer.selected_workbench_item = next(
+               index
+               for index, entry in enumerate(self._workbench_items)
+               if Path(entry["path"]).resolve() == path
+          )
           self._refresh_workbench(reset_zoom=True, update_camera=True)
           self.status_label.setText(
                f"Workbench: {len(self._workbench_items)} project(s). "
@@ -4636,7 +4671,7 @@ class WorkspaceScreen(QWidget):
 
      def _save_workbench_transforms(self):
           if not self._workbench_items:
-               return
+               return True
           transforms = {
                item["path"]: {
                     "offset": item["offset"],
@@ -4651,7 +4686,8 @@ class WorkspaceScreen(QWidget):
                WorkspaceFiles.save_workbench_transforms(transforms)
           except (OSError, ValueError) as error:
                self.status_label.setText(f"Could not save hologram edits: {error}")
-               return
+               return False
+          return True
 
      def _scale_selected_workbench_item(self, scale_factor):
           item_index = self.viewer.focused_workbench_item
@@ -4815,10 +4851,11 @@ class WorkspaceScreen(QWidget):
                f"Removed the most recent hologram: {removed['name']}."
           )
 
-     def _combine_holograms(self):
+     def _combine_holograms(self, moving_index=None, target_index=None):
           if len(self._workbench_items) < 2:
-               return
-          moving_index = self.viewer.selected_workbench_item
+               return False
+          if moving_index is None:
+               moving_index = self.viewer.selected_workbench_item
           if moving_index is None or moving_index >= len(self._workbench_items):
                moving_index = len(self._workbench_items) - 1
           moving_item = self._workbench_items[moving_index]
@@ -4834,12 +4871,24 @@ class WorkspaceScreen(QWidget):
           moving_bounds = self._combined_bounds(moving_indices, all_bounds)
           moving_center, moving_half = moving_bounds
           target_groups = {}
-          for index, entry in enumerate(self._workbench_items):
-               if entry["group_id"] != moving_group:
-                    target_groups.setdefault(entry["group_id"], []).append(index)
+          if target_index is not None:
+               if not 0 <= target_index < len(self._workbench_items):
+                    raise ValueError("Choose a valid target hologram.")
+               target_group = self._workbench_items[target_index]["group_id"]
+               if target_group == moving_group:
+                    self.status_label.setText("These holograms are already combined.")
+                    return False
+               target_groups[target_group] = [
+                    index for index, entry in enumerate(self._workbench_items)
+                    if entry["group_id"] == target_group
+               ]
+          else:
+               for index, entry in enumerate(self._workbench_items):
+                    if entry["group_id"] != moving_group:
+                         target_groups.setdefault(entry["group_id"], []).append(index)
           if not target_groups:
                self.status_label.setText("These holograms are already combined.")
-               return
+               return False
           target_group = min(
                target_groups,
                key=lambda group_id: sum(
@@ -4878,10 +4927,12 @@ class WorkspaceScreen(QWidget):
                          entry["offset"][axis] += delta[axis]
                          entry["group_id"] = target_group
           self._refresh_workbench(reset_zoom=True, update_camera=True)
-          self._save_workbench_transforms()
+          if not self._save_workbench_transforms():
+               return False
           self.status_label.setText(
                "Snapped the holograms together as one movable assembly."
           )
+          return True
 
      def _remove_selected_hologram(self):
           item_index = self.viewer.focused_workbench_item
@@ -4999,7 +5050,8 @@ class WorkspaceScreen(QWidget):
           self._refresh_projects()
           self._select_path(path)
           self.status_label.setText(
-               "Created an editable AI-generated AIKO design."
+               f"Created {path.with_suffix('.obj').name} and an editable "
+               "AIKO source project."
           )
           return path
 
@@ -5018,7 +5070,12 @@ class WorkspaceScreen(QWidget):
           if design is None:
                return
           shape, accepted = QInputDialog.getItem(
-               self, "Add part", "Primitive:", ("box", "sphere", "cylinder"), 0, False
+               self,
+               "Add part",
+               "Shape:",
+               tuple(sorted(WorkspaceFiles.PRIMITIVES)),
+               0,
+               False,
           )
           if not accepted:
                return
@@ -5230,7 +5287,8 @@ class WorkspaceScreen(QWidget):
                     return "What would you like me to create as a 3D design?"
                path = self._create_design_from_prompt(payload)
                return (
-                    f"Created {path.name} and added it to the workbench."
+                    f"Created {path.with_suffix('.obj').name} and opened the "
+                    f"design in the workbench. Editable source: {path.name}."
                )
           if action == "open":
                self.show_workspace()
@@ -5291,6 +5349,146 @@ class WorkspaceScreen(QWidget):
                     f"Moved {path.name} to the recoverable workspace trash "
                     f"({removed_path.parent.name})."
                )
+          if action == "rename_entry":
+               if "|" not in payload:
+                    return "Which workspace item should I rename, and what should its new name be?"
+               name, new_name = payload.split("|", 1)
+               path = self._find_workspace_entry(name)
+               renamed_path = WorkspaceFiles.rename_workspace_entry(path, new_name)
+               if not self._remap_workspace_references(path, renamed_path):
+                    raise ValueError(
+                         "The item was renamed, but saved hologram edits could not be updated."
+                    )
+               return f"Renamed it to {renamed_path.name}."
+          if action == "duplicate_entry":
+               name, destination_name = (
+                    payload.split("|", 1) if "|" in payload else (payload, "")
+               )
+               if not name:
+                    return "Which workspace file or folder should I duplicate?"
+               path = self._find_workspace_entry(name)
+               destination_folder = None
+               if destination_name:
+                    destination_folder = self._find_workspace_entry(destination_name)
+                    if not destination_folder.is_dir():
+                         raise ValueError("The copy destination must be a workspace folder.")
+               duplicate = WorkspaceFiles.duplicate_workspace_entry(
+                    path, destination_folder
+               )
+               self._refresh_projects()
+               return f"Created a copy at {duplicate.name}."
+          if action == "move_entry":
+               if payload.count("|") != 1:
+                    return "Which workspace item should I move, and to which folder?"
+               name, destination_name = payload.split("|", 1)
+               source = self._find_workspace_entry(name)
+               destination_folder = self._find_workspace_entry(destination_name)
+               if not destination_folder.is_dir():
+                    raise ValueError("The move destination must be a workspace folder.")
+               moved_path = WorkspaceFiles.move_workspace_entry(
+                    source, destination_folder
+               )
+               if not self._remap_workspace_references(source, moved_path):
+                    raise ValueError(
+                         "The item was moved, but saved hologram edits could not be updated."
+                    )
+               return f"Moved {source.name} into {destination_folder.name}."
+          if action == "remove_folder":
+               if not payload:
+                    return "Which workspace folder should I move to recoverable trash?"
+               folder = self._find_workspace_entry(payload)
+               if not folder.is_dir():
+                    raise ValueError("Name a workspace folder to remove.")
+               folder = folder.resolve()
+               original_items = self._workbench_items
+               original_selected = self.viewer.selected_workbench_item
+               original_focused = self.viewer.focused_workbench_item
+               self._discard_pending_mesh_loads_under(folder)
+               self._workbench_items = [
+                    item for item in self._workbench_items
+                    if not Path(item["path"]).resolve().is_relative_to(folder)
+               ]
+               self.viewer.focused_workbench_item = None
+               self.viewer.selected_workbench_item = None
+               if self.selected_project is not None and Path(
+                    self.selected_project["path"]
+               ).resolve().is_relative_to(folder):
+                    self.selected_project = None
+               if self.current_folder.resolve().is_relative_to(folder):
+                    self.current_folder = folder.parent
+               if self._workbench_items and not self._save_workbench_transforms():
+                    self._workbench_items = original_items
+                    self.viewer.selected_workbench_item = original_selected
+                    self.viewer.focused_workbench_item = original_focused
+                    self._refresh_workbench(update_camera=True)
+                    raise ValueError(
+                         "The folder was not trashed because hologram edits could not be saved."
+                    )
+               removed_folder = WorkspaceFiles.remove_workspace_folder(folder)
+               self._refresh_projects()
+               self._refresh_workbench(reset_zoom=True, update_camera=True)
+               return (
+                    f"Moved the folder {folder.name} to recoverable workspace "
+                    f"trash ({removed_folder.parent.name})."
+               )
+          if action == "move_hologram":
+               if not payload:
+                    return "Which hologram should I move, and in what direction?"
+               name, axis, distance = payload.split("|")
+               index = self._find_workbench_item(name)
+               distance = float(distance)
+               if axis not in {"x", "y", "z"} or not math.isfinite(distance):
+                    raise ValueError("Choose a finite movement distance on the X, Y, or Z axis.")
+               if abs(distance) > 1000:
+                    raise ValueError("A hologram move cannot exceed 1000 inches.")
+               group_id = self._workbench_items[index]["group_id"]
+               for item in self._workbench_items:
+                    if item["group_id"] == group_id and abs(
+                         item["offset"]["xyz".index(axis)] + distance
+                    ) > 1000:
+                         raise ValueError("That move would exceed the 1000-inch workspace limit.")
+               delta = [0.0, 0.0, 0.0]
+               delta["xyz".index(axis)] = distance
+               self._move_workbench_item(index, *delta)
+               if not self._save_workbench_transforms():
+                    raise ValueError("The hologram moved, but its saved transform could not be updated.")
+               return f"Moved {name} {abs(distance):g} inches on the {axis.upper()} axis."
+          if action == "combine_holograms":
+               if "|" not in payload:
+                    return "Which two holograms should I combine?"
+               moving_name, target_name = payload.split("|", 1)
+               moving_index = self._find_workbench_item(moving_name)
+               target_index = self._find_workbench_item(target_name)
+               if (
+                    self._workbench_items[moving_index]["group_id"]
+                    == self._workbench_items[target_index]["group_id"]
+               ):
+                    raise ValueError("Those holograms are already combined.")
+               if not self._combine_holograms(moving_index, target_index):
+                    raise ValueError("Could not combine the named holograms.")
+               return f"Combined {moving_name} with {target_name} as one movable assembly."
+          if action == "reorder_hologram":
+               parts = payload.split("|")
+               if len(parts) == 2:
+                    name, placement = parts
+                    other_name = None
+               elif len(parts) == 3:
+                    name, placement, other_name = parts
+               else:
+                    return "Which hologram should I reorder?"
+               self._reorder_workbench_item(name, placement, other_name)
+               return f"Reordered {name} on the workbench."
+          if action == "reorder_entry":
+               parts = payload.split("|")
+               if len(parts) == 2:
+                    name, placement = parts
+                    other_name = None
+               elif len(parts) == 3:
+                    name, placement, other_name = parts
+               else:
+                    return "Which workspace item should I reorder?"
+               self._reorder_workspace_entry(name, placement, other_name)
+               return f"Reordered {name} in the workspace."
           if action == "focus_project":
                index = self._find_workbench_item(payload)
                self._on_workbench_item_selected(index)
@@ -5318,7 +5516,8 @@ class WorkspaceScreen(QWidget):
           if action == "combine":
                if len(self._workbench_items) < 2:
                     raise ValueError("Add at least two holograms before combining them.")
-               self._combine_holograms()
+               if not self._combine_holograms():
+                    raise ValueError("Could not combine the selected holograms.")
                return "Snapped the holograms together."
           if action == "clear_workbench":
                self._clear_workbench()
@@ -5341,10 +5540,14 @@ class WorkspaceScreen(QWidget):
                if path is None:
                     raise ValueError("Select or focus an editable AIKO 3D project first.")
                if not payload:
-                    return "What part should I add: a box, sphere, or cylinder?"
+                    return (
+                         "What shape should I add: "
+                         f"{', '.join(sorted(WorkspaceFiles.PRIMITIVES))}?"
+                    )
                if payload not in WorkspaceFiles.PRIMITIVES:
                     raise ValueError(
-                         "Say add a box, add a sphere, or add a cylinder."
+                         "Choose one of these shapes: "
+                         f"{', '.join(sorted(WorkspaceFiles.PRIMITIVES))}."
                     )
                WorkspaceFiles.add_part(path, payload)
                if not self._reload_workbench_design(path):
@@ -5383,6 +5586,46 @@ class WorkspaceScreen(QWidget):
                if not self._reload_workbench_design(path):
                     self._select_project_path()
                return f"Moved {name} along the {axis.upper()} axis."
+          if action == "align_parts":
+               if not payload:
+                    return "Which two parts should I align, and along which axis?"
+               moving_name, target_name, axis = payload.split("|")
+               path = self._selected_parametric_path()
+               if path is None:
+                    raise ValueError("Select or focus an editable AIKO 3D project first.")
+               WorkspaceFiles.align_parts(path, moving_name, target_name, axis)
+               self._reload_workbench_design(path)
+               return f"Aligned {moving_name} with {target_name} on the {axis.upper()} axis."
+          if action == "resize_part":
+               if not payload:
+                    return "Which part should I resize, and to what three dimensions?"
+               name, *dimensions = payload.split("|")
+               path = self._selected_parametric_path()
+               if path is None:
+                    raise ValueError("Select or focus an editable AIKO 3D project first.")
+               WorkspaceFiles.resize_part(
+                    path, name, [float(value) for value in dimensions]
+               )
+               self._reload_workbench_design(path)
+               return f"Resized {name} to {', '.join(dimensions)} inches."
+          if action == "group_parts":
+               if "|" not in payload:
+                    return "Which two parts should I group?"
+               path = self._selected_parametric_path()
+               if path is None:
+                    raise ValueError("Select or focus an editable AIKO 3D project first.")
+               group_id = WorkspaceFiles.group_parts(
+                    path, payload.split("|", 1)
+               )
+               self._reload_workbench_design(path)
+               return f"Grouped the parts as {group_id}. Their geometry remains editable."
+          if action == "ungroup_parts":
+               path = self._selected_parametric_path()
+               if path is None:
+                    raise ValueError("Select or focus an editable AIKO 3D project first.")
+               names = WorkspaceFiles.ungroup_parts(path, payload)
+               self._reload_workbench_design(path)
+               return f"Ungrouped {', '.join(names)}."
           if action == "import_file":
                if not payload:
                     return "What is the full path of the file to import?"
@@ -5573,6 +5816,127 @@ class WorkspaceScreen(QWidget):
                raise ValueError("Select or name a hologram first.")
           return index
 
+     def _remap_workspace_references(self, old_path, new_path):
+          old_path = Path(old_path).resolve()
+          new_path = Path(new_path).resolve()
+          self._discard_pending_mesh_loads_under(old_path)
+
+          def remap(path):
+               path = Path(path).resolve()
+               if path == old_path or path.is_relative_to(old_path):
+                    return new_path / path.relative_to(old_path)
+               return path
+
+          self.current_folder = remap(self.current_folder)
+          if self.selected_project is not None:
+               selected_path = remap(self.selected_project["path"])
+               self.selected_project["path"] = str(selected_path)
+               self.selected_project["name"] = selected_path.stem
+          for item in self._workbench_items:
+               item_path = remap(item["path"])
+               if item_path != Path(item["path"]).resolve():
+                    item["path"] = str(item_path)
+                    item["name"] = item_path.stem
+          for project in self._pending_mesh_projects.values():
+               project_path = remap(project["path"])
+               project["path"] = str(project_path)
+               project["name"] = project_path.stem
+          self._refresh_projects()
+          if self._workbench_items:
+               self._refresh_workbench(update_camera=True)
+               return self._save_workbench_transforms()
+          return True
+
+     def _discard_pending_mesh_loads_under(self, path):
+          path = Path(path).resolve()
+          for request_id, project in list(self._pending_mesh_projects.items()):
+               project_path = Path(project["path"]).resolve()
+               if project_path == path or project_path.is_relative_to(path):
+                    self._pending_mesh_projects.pop(request_id, None)
+                    self._pending_mesh_generations.pop(request_id, None)
+
+     def _reorder_workbench_item(self, name, placement, other_name=None):
+          moving_index = self._find_workbench_item(name)
+          moving_group = self._workbench_items[moving_index]["group_id"]
+          moving_items = [
+               item for item in self._workbench_items
+               if item["group_id"] == moving_group
+          ]
+          remaining = [
+               item for item in self._workbench_items
+               if item["group_id"] != moving_group
+          ]
+          if placement == "top":
+               insert_at = 0
+          elif placement == "bottom":
+               insert_at = len(remaining)
+          else:
+               target_index = self._find_workbench_item(other_name)
+               target_group = self._workbench_items[target_index]["group_id"]
+               if target_group == moving_group:
+                    raise ValueError("Choose a different target hologram.")
+               target_positions = [
+                    index for index, item in enumerate(remaining)
+                    if item["group_id"] == target_group
+               ]
+               if not target_positions:
+                    raise ValueError("Could not locate the target hologram.")
+               insert_at = (
+                    min(target_positions)
+                    if placement == "before"
+                    else max(target_positions) + 1
+               )
+          self._workbench_items = (
+               remaining[:insert_at] + moving_items + remaining[insert_at:]
+          )
+          self.viewer.selected_workbench_item = next(
+               index for index, item in enumerate(self._workbench_items)
+               if item["group_id"] == moving_group
+          )
+          self.viewer.focused_workbench_item = None
+          self._refresh_workbench(reset_zoom=True, update_camera=True)
+          if not self._save_workbench_transforms():
+               raise ValueError("The order changed, but hologram edits could not be saved.")
+          WorkspaceFiles.save_workbench_order([
+               item["path"] for item in self._workbench_items
+          ])
+
+     def _reorder_workspace_entry(self, name, placement, other_name=None):
+          projects = WorkspaceFiles.list_projects(
+               self.project_type, self.current_folder
+          )
+
+          def find_index(target_name):
+               matches = [
+                    index for index, project in enumerate(projects)
+                    if target_name.casefold() in {
+                         project["name"].casefold(),
+                         Path(project["path"]).name.casefold(),
+                         Path(project["path"]).stem.casefold(),
+                    }
+               ]
+               if len(matches) != 1:
+                    raise ValueError(
+                         f"Could not identify one workspace item named {target_name!r}."
+                    )
+               return matches[0]
+
+          entry = projects.pop(find_index(name))
+          if placement == "top":
+               insert_at = 0
+          elif placement == "bottom":
+               insert_at = len(projects)
+          else:
+               target_index = find_index(other_name)
+               insert_at = target_index + (placement == "after")
+          projects.insert(insert_at, entry)
+          WorkspaceFiles.save_item_order(
+               self.current_folder,
+               self.project_type,
+               [project["path"] for project in projects],
+          )
+          self._refresh_projects()
+
      def _selected_or_focused_workbench_item(self):
           index = self.viewer.focused_workbench_item
           if index is None:
@@ -5668,37 +6032,36 @@ class CustomTopBar(QWidget):
            layout = QHBoxLayout(self)
            layout.setAlignment(Qt.AlignRight)
            map_button = QPushButton("Map")
-           map_button.setStyleSheet("height:40px; line-height:40px; background-color: white; color: black;")
+           map_button.setStyleSheet("height:40px;")
            message_button = QPushButton()
            message_icon = QIcon(GraphicsDirectoryPath("chats.png"))
            message_button.setIcon(message_icon)
            message_button.setText(" Chat")
-           message_button.setStyleSheet("height:40px; line-height:40px ; background-color: white; color: black;")
+           message_button.setStyleSheet("height:40px;")
            minimize_button = QPushButton()
            minimize_icon = QIcon(GraphicsDirectoryPath("minimize.png"))
            minimize_button.setIcon(minimize_icon)
-           minimize_button.setStyleSheet("background-color:white;")
            minimize_button.clicked.connect(self.minimizeWindow)
            self.maximize_button = QPushButton()
            self.maximize_icon = QIcon(GraphicsDirectoryPath("maximize.png"))
            self.restore_icon = QIcon(GraphicsDirectoryPath("minimize.png"))
            self.maximize_button.setIcon(self.maximize_icon)
            self.maximize_button.setFlat(True)
-           self.maximize_button.setStyleSheet("background-color:white;")
            self.maximize_button.clicked.connect(self.maximizeWindow)
            close_button = QPushButton()
            close_icon = QIcon(GraphicsDirectoryPath("close.png"))
            close_button.setIcon(close_icon)
-           close_button.setStyleSheet("background-color:white;")
+           close_button.setToolTip("Close AIKO")
            close_button.clicked.connect(self.closeWindow)
            title_label = QLabel(f"{str(Assistantname)} AI   ")
-           title_label.setStyleSheet("color: black; font-size: 18px; background-color: white;")
+           title_label.setStyleSheet(
+                "color:#c9fbff; font-size:18px; font-weight:bold; "
+                "background:transparent;"
+           )
            map_button.clicked.connect(lambda: self.stacked_widget.setCurrentIndex(0))
            message_button.clicked.connect(lambda: self.stacked_widget.setCurrentIndex(1))
            workspace_button = QPushButton("Workspace")
-           workspace_button.setStyleSheet(
-                "height:40px; line-height:40px; background-color: white; color: black;"
-           )
+           workspace_button.setStyleSheet("height:40px;")
            workspace_button.clicked.connect(
                 lambda: self.stacked_widget.setCurrentIndex(2)
            )
@@ -5716,7 +6079,9 @@ class CustomTopBar(QWidget):
 
      def paintEvent(self, event):
            painter = QPainter(self)
-           painter.fillRect(self.rect(), Qt.white)
+           painter.fillRect(self.rect(), QColor(3, 12, 21))
+           painter.setPen(QPen(QColor(57, 217, 223, 150), 1))
+           painter.drawLine(0, self.height() - 1, self.width(), self.height() - 1)
            super().paintEvent(event)
 
 
@@ -5757,6 +6122,7 @@ class MainWindow(QMainWindow):
 
      def initUI(self):
           global _notification_bridge_ready, _pending_reminder_notification
+          global _pending_topic_watch_notifications
           _ensure_runtime_files()
           desktop = QApplication.desktop()
           screen_width = desktop.screenGeometry().width()
@@ -5797,14 +6163,21 @@ class MainWindow(QMainWindow):
           _image_selection_bridge.reminder_acknowledged.connect(
                self._close_reminder_notification
           )
+          _image_selection_bridge.topic_watch_notification_requested.connect(
+               self._show_topic_watch_notification
+          )
           with _notification_state_lock:
                _notification_bridge_ready = True
                pending_reminder = _pending_reminder_notification
                _pending_reminder_notification = None
+               pending_topic_notifications = _pending_topic_watch_notifications
+               _pending_topic_watch_notifications = []
           global _workspace_bridge_connected
           _workspace_bridge_connected = True
           if pending_reminder is not None:
                self._show_reminder_notification(pending_reminder)
+          for notification in pending_topic_notifications:
+               self._show_topic_watch_notification(notification)
 
      def _show_reminder_notification(self, reminder):
           reminder_id = str(reminder.get("id", ""))
@@ -5823,6 +6196,11 @@ class MainWindow(QMainWindow):
                notification.close()
                notification.deleteLater()
           self.conversation_map_screen.reminder_panel.refresh()
+
+     def _show_topic_watch_notification(self, notification):
+          title, message, is_error = notification
+          show_message = QMessageBox.warning if is_error else QMessageBox.information
+          show_message(self, title, message)
 
      def open_conversation(self, conversation):
           ActivateConversation(conversation["path"])
@@ -5857,6 +6235,88 @@ class MainWindow(QMainWindow):
 def GraphicalUserInterface():
     _ensure_runtime_files()
     app = QApplication(sys.argv)
+    app.setStyleSheet("""
+        QWidget {
+            color: #e4f5fb;
+            font-family: "Segoe UI";
+        }
+        QPushButton {
+            color: #e4faff;
+            background: #0b2433;
+            border: 1px solid #28758a;
+            border-radius: 8px;
+            padding: 6px 12px;
+            font-weight: 600;
+        }
+        QPushButton:hover {
+            background: #123647;
+            border-color: #39d9df;
+        }
+        QPushButton:pressed {
+            background: #0a1a28;
+            border-color: #a6e22e;
+        }
+        QPushButton:checked {
+            background: #174963;
+            border-color: #a6e22e;
+        }
+        QPushButton:disabled {
+            color: #738995;
+            background: #101a22;
+            border-color: #263b46;
+        }
+        QLineEdit, QTextEdit, QPlainTextEdit, QComboBox,
+        QSpinBox, QDoubleSpinBox, QDateEdit, QDateTimeEdit {
+            color: #eefaff;
+            background: rgba(3, 14, 23, 220);
+            border: 1px solid #285064;
+            border-radius: 8px;
+            padding: 6px 8px;
+            selection-background-color: #176077;
+        }
+        QLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus,
+        QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {
+            border-color: #39d9df;
+        }
+        QComboBox QAbstractItemView {
+            color: #eefaff;
+            background: #071521;
+            border: 1px solid #28758a;
+            selection-background-color: #174963;
+        }
+        QScrollBar:vertical {
+            width: 10px;
+            margin: 2px;
+            background: transparent;
+        }
+        QScrollBar::handle:vertical {
+            min-height: 24px;
+            border-radius: 4px;
+            background: #24566a;
+        }
+        QScrollBar::handle:vertical:hover { background: #39aeb7; }
+        QScrollBar:horizontal {
+            height: 10px;
+            margin: 2px;
+            background: transparent;
+        }
+        QScrollBar::handle:horizontal {
+            min-width: 24px;
+            border-radius: 4px;
+            background: #24566a;
+        }
+        QScrollBar::handle:horizontal:hover { background: #39aeb7; }
+        QScrollBar::add-line, QScrollBar::sub-line {
+            width: 0;
+            height: 0;
+        }
+        QToolTip {
+            color: #e4faff;
+            background: #071521;
+            border: 1px solid #28758a;
+            padding: 5px;
+        }
+    """)
     window = MainWindow()
     window.show()
     sys.exit(app.exec_())

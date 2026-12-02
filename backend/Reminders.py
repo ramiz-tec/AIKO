@@ -280,3 +280,38 @@ def TakeDueReminders(now: datetime | None = None) -> list[dict]:
         if changed:
             _write_reminders(reminders)
     return due_reminders
+
+
+def ListDuePushReminders(now: datetime | None = None) -> list[dict]:
+    """Return due reminders not yet delivered through the remote push service."""
+    current_time = now or datetime.now().astimezone()
+    with _STORE_LOCK:
+        reminders = _read_reminders()
+    due_reminders = []
+    for reminder in reminders:
+        if reminder.get("push_notified"):
+            continue
+        try:
+            due_at = datetime.fromisoformat(reminder["due_at"])
+        except (KeyError, TypeError, ValueError) as error:
+            raise RuntimeError("A saved reminder has an invalid due time.") from error
+        if due_at.tzinfo is None or due_at.utcoffset() is None:
+            raise RuntimeError("A saved reminder is missing its timezone.")
+        if due_at <= current_time:
+            due_reminders.append(reminder)
+    return due_reminders
+
+
+def MarkReminderPushNotified(reminder_id: str) -> bool:
+    """Record successful remote delivery so the scheduler will not resend it."""
+    if not reminder_id:
+        return False
+    with _STORE_LOCK:
+        reminders = _read_reminders()
+        for reminder in reminders:
+            if str(reminder.get("id")) == str(reminder_id):
+                reminder["push_notified"] = True
+                reminder["notified"] = True
+                _write_reminders(reminders)
+                return True
+    return False

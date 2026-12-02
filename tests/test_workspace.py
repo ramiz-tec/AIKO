@@ -1,10 +1,11 @@
+import json
 import math
 import tempfile
 import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, mock_open, patch
 
 from PyQt5.QtCore import QPoint, Qt
 from PyQt5.QtWidgets import (
@@ -25,7 +26,10 @@ from frontend.GUI import (
     OrbMapCanvas,
     ReminderNotification,
     SetSpeechLevel,
+    UpdateConversationOrbCategory,
     WorkspaceScreen,
+    _classify_conversation,
+    _load_conversations,
 )
 
 
@@ -110,6 +114,28 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(len(Workspace.load_mesh(project)), 64)
         self.assertEqual(len(triangles), 64 + 8 * 16 * 2)
 
+    def test_created_design_has_an_openable_obj_companion(self):
+        project = Workspace.create_design("A 3D printable chair")
+        obj_path = project.with_suffix(".obj")
+
+        self.assertTrue(project.is_file())
+        self.assertTrue(obj_path.is_file())
+        self.assertEqual(Workspace.get_active_project(), project.resolve())
+        self.assertIn(
+            obj_path.stem,
+            {item["name"] for item in Workspace.list_projects("3D")},
+        )
+        self.assertEqual(
+            len(Workspace.load_mesh(obj_path)),
+            len(Workspace.load_mesh(project)),
+        )
+        self.assertIn("f ", obj_path.read_text(encoding="utf-8"))
+
+        second_project = Workspace.create_design("A 3D printable chair")
+        self.assertNotEqual(second_project, project)
+        self.assertTrue(second_project.with_suffix(".obj").is_file())
+        self.assertTrue(obj_path.is_file())
+
     def test_building_prompt_uses_ai_generated_geometry(self):
         generated_parts = [
             {"name": "Foundation", "shape": "box", "position": [0, 0, 0],
@@ -157,8 +183,94 @@ class WorkspaceTests(unittest.TestCase):
         project = Workspace.create_design("A box")
         with self.assertRaisesRegex(ValueError, "at least one part"):
             Workspace.remove_part(project, 0)
-        with self.assertRaisesRegex(ValueError, "box, sphere, or cylinder"):
-            Workspace.add_part(project, "torus")
+        with self.assertRaisesRegex(ValueError, "supported shape"):
+            Workspace.add_part(project, "mesh")
+
+    def test_curved_and_angled_shapes_build_mesh_geometry(self):
+        parts = [
+            {"name": shape, "shape": shape, "position": [0, 0, 0],
+             "size": [2, 1, 0.6]}
+            for shape in ("cone", "dome", "torus", "wedge")
+        ]
+
+        triangles = Workspace.mesh_from_design({"parts": parts}, normalize=False)
+
+        self.assertEqual(len(triangles), 824)
+        self.assertTrue(all(
+            math.isfinite(value)
+            for triangle in triangles
+            for vertex in triangle
+            for value in vertex
+        ))
+
+    def test_orb_category_uses_all_user_messages_and_stays_consistent(self):
+        chat_path = Path(self.temporary_directory.name) / "ChatLog_1.json"
+        chat_path.write_text(json.dumps([
+            {"role": "user", "content": "Make a new design of a chair"},
+            {"role": "assistant", "content": "I can help with that."},
+            {"role": "user", "content": "Thanks, that looks good."},
+        ]), encoding="utf-8")
+
+        category = UpdateConversationOrbCategory(
+            str(chat_path),
+            "Thanks, that looks good.",
+            "general",
+        )
+
+        self.assertEqual(category, "design")
+        self.assertEqual(
+            Path(f"{chat_path}.category").read_text(encoding="utf-8"),
+            "design",
+        )
+
+    def test_loading_orbs_reclassifies_and_persists_saved_colors(self):
+        chat_directory = Path(self.temporary_directory.name) / "Chats"
+        chat_directory.mkdir()
+        chat_path = chat_directory / "ChatLog_1.json"
+        chat_path.write_text(json.dumps([
+            {"role": "user", "content": "What's the latest news about AI?"},
+        ]), encoding="utf-8")
+        category_path = Path(f"{chat_path}.category")
+        category_path.write_text("conversation", encoding="utf-8")
+
+        with patch("frontend.GUI.ChatLogDirPath", str(chat_directory)):
+            conversations = _load_conversations()
+
+        self.assertEqual(conversations[0]["category"], "search")
+        self.assertEqual(category_path.read_text(encoding="utf-8"), "search")
+
+    def test_google_mention_does_not_make_conversation_orb_a_search_orb(self):
+        category = _classify_conversation([
+            {"role": "user", "content": "What is Google?"},
+        ])
+
+        self.assertEqual(category, "conversation")
+
+    def test_triangle_mesh_parts_scale_and_round_trip_in_design_files(self):
+        project = Workspace.create_design("A generated triangle mesh")
+        design = Workspace.load_design(project)
+        mesh_part = {
+            "name": "Helmet shell",
+            "shape": "mesh",
+            "position": [1.0, 2.0, 3.0],
+            "size": [2.0, 4.0, 6.0],
+            "vertices": [
+                [-1.0, -1.0, -1.0],
+                [1.0, -1.0, -1.0],
+                [0.0, 1.0, -1.0],
+                [0.0, 0.0, 1.0],
+            ],
+            "faces": [[0, 1, 2], [0, 3, 1], [1, 3, 2], [2, 3, 0]],
+        }
+        design["parts"] = [mesh_part]
+
+        Workspace.save_design(project, design)
+        saved_design = Workspace.load_design(project)
+        triangles = Workspace.mesh_from_design(saved_design, normalize=False)
+
+        self.assertEqual(saved_design["parts"][0], mesh_part)
+        self.assertEqual(len(triangles), 4)
+        self.assertEqual(triangles[0], ((0.0, 0.0, 0.0), (2.0, 0.0, 0.0), (1.0, 4.0, 0.0)))
 
     def test_workbench_transform_state_round_trips_for_workspace_models(self):
         project = Workspace.create_design("A saved workbench model")
@@ -283,6 +395,81 @@ class WorkspaceTests(unittest.TestCase):
         self.assertTrue(target.is_file())
         self.assertEqual(target.parent.name, ".Trash")
 
+    def test_workspace_items_can_be_renamed_copied_moved_and_trashed(self):
+        source_folder = Workspace.create_folder("Source")
+        destination_folder = Workspace.create_folder("Destination")
+        source_file = source_folder / "sample.obj"
+        source_file.write_text("mesh", encoding="utf-8")
+
+        renamed = Workspace.rename_workspace_entry(source_file, "renamed")
+        duplicate = Workspace.duplicate_workspace_entry(renamed)
+        moved = Workspace.move_workspace_entry(duplicate, destination_folder)
+        trashed = Workspace.remove_workspace_folder(source_folder)
+
+        self.assertEqual(renamed.name, "renamed.obj")
+        self.assertEqual(duplicate.name, "renamed_copy.obj")
+        self.assertTrue(moved.is_file())
+        self.assertEqual(moved.parent, destination_folder)
+        self.assertFalse(source_folder.exists())
+        self.assertTrue((trashed / "renamed.obj").is_file())
+        self.assertEqual(trashed.parent.name, ".Trash")
+
+    def test_workspace_folder_cannot_be_moved_inside_itself(self):
+        folder = Workspace.create_folder("Parent")
+        child = Workspace.create_folder("Child", parent=folder)
+
+        with self.assertRaisesRegex(ValueError, "inside itself"):
+            Workspace.move_workspace_entry(folder, child)
+
+    def test_tinkercad_links_keep_their_display_names_when_renamed_or_copied(self):
+        link = Workspace.add_external_project(
+            "Original Name",
+            "https://www.tinkercad.com/things/abc-123",
+        )
+
+        renamed = Workspace.rename_workspace_entry(link, "Updated Name")
+        duplicate = Workspace.duplicate_workspace_entry(renamed)
+        second_duplicate = Workspace.duplicate_workspace_entry(renamed)
+        names = {
+            project["name"] for project in Workspace.list_projects("3D")
+            if project["kind"] == "link"
+        }
+
+        self.assertEqual(renamed.name, "Updated Name.tinkercad.json")
+        self.assertEqual(duplicate.name, "Updated Name_copy.tinkercad.json")
+        self.assertEqual(
+            second_duplicate.name,
+            "Updated Name_copy_2.tinkercad.json",
+        )
+        self.assertIn("Updated Name", names)
+        self.assertIn("Updated Name_copy", names)
+        self.assertIn("Updated Name_copy_2", names)
+
+    def test_parametric_parts_can_be_aligned_resized_and_reversibly_grouped(self):
+        project = Workspace.create_design("A box")
+        Workspace.add_part(project, "sphere", "Upper")
+        design = Workspace.load_design(project)
+        design["parts"][0]["position"][0] = 4
+        Workspace.save_design(project, design)
+
+        Workspace.align_parts(project, "Upper", "Generated Part", "x")
+        Workspace.resize_part(project, "Upper", [2, 3, 4])
+        group_id = Workspace.group_parts(
+            project, ["Generated Part", "Upper"]
+        )
+        grouped_design = Workspace.load_design(project)
+        ungrouped = Workspace.ungroup_parts(project, "Upper")
+        final_design = Workspace.load_design(project)
+
+        self.assertEqual(grouped_design["parts"][1]["position"][0], 4)
+        self.assertEqual(grouped_design["parts"][1]["size"], [2, 3, 4])
+        self.assertEqual(
+            {part["group_id"] for part in grouped_design["parts"]},
+            {group_id},
+        )
+        self.assertEqual(ungrouped, ["Generated Part", "Upper"])
+        self.assertTrue(all("group_id" not in part for part in final_design["parts"]))
+
     def test_workspace_command_parser_requires_explicit_actions(self):
         self.assertEqual(
             Workspace.parse_workspace_command("create a 3D design of a box"),
@@ -292,9 +479,18 @@ class WorkspaceTests(unittest.TestCase):
             Workspace.parse_workspace_command("add a cylinder to the current project"),
             ("add_part", "cylinder"),
         )
+        for shape in ("cone", "dome", "torus", "wedge"):
+            with self.subTest(shape=shape):
+                self.assertEqual(
+                    Workspace.parse_workspace_command(f"add a {shape}"),
+                    ("add_part", shape),
+                )
         self.assertEqual(
             Workspace.parse_workspace_command("remove workspace file sample.obj"),
             ("remove_file", "sample.obj"),
+        )
+        self.assertIsNone(
+            Workspace.parse_workspace_command("Can you make sense of this?")
         )
         self.assertIsNone(Workspace.parse_workspace_command("maybe remove the file"))
 
@@ -309,6 +505,10 @@ class WorkspaceTests(unittest.TestCase):
             "create folder": ("create_folder", ""),
             "switch to circuits": ("switch_type", "Circuits"),
             "open project bridge.aiko3d": ("open_project", "bridge.aiko3d"),
+            "open workspace file bridge.obj": (
+                "open_project",
+                "bridge.obj",
+            ),
             "open folder Prototype Parts": (
                 "open_project",
                 "Prototype Parts",
@@ -345,6 +545,59 @@ class WorkspaceTests(unittest.TestCase):
                 "Desk Lamp|https://www.tinkercad.com/things/abc-123",
             ),
             "remove file Bridge": ("remove_file", "Bridge"),
+            "move hologram Chair left": (
+                "move_hologram",
+                "Chair|x|-2",
+            ),
+            "move hologram Chair right by 3 inches": (
+                "move_hologram",
+                "Chair|x|3",
+            ),
+            "move the selected hologram to the left": (
+                "move_hologram",
+                "|x|-2",
+            ),
+            "combine hologram Chair with Table": (
+                "combine_holograms",
+                "Chair|Table",
+            ),
+            "rename file Chair.aiko3d to Seat": (
+                "rename_entry",
+                "Chair.aiko3d|Seat",
+            ),
+            "duplicate folder Parts to folder Backup": (
+                "duplicate_entry",
+                "Parts|Backup",
+            ),
+            "move folder Parts to folder Backup": (
+                "move_entry",
+                "Parts|Backup",
+            ),
+            "delete folder Prototype Parts": (
+                "remove_folder",
+                "Prototype Parts",
+            ),
+            "reorder hologram Chair before Table": (
+                "reorder_hologram",
+                "Chair|before|Table",
+            ),
+            "move file Chair to top": (
+                "reorder_entry",
+                "Chair|top",
+            ),
+            "align part Arm with part Body on x axis": (
+                "align_parts",
+                "Arm|Body|x",
+            ),
+            "resize part Arm to 2 x 3 x 4 inches": (
+                "resize_part",
+                "Arm|2|3|4",
+            ),
+            "group parts Arm and Body": (
+                "group_parts",
+                "Arm|Body",
+            ),
+            "ungroup part Arm": ("ungroup_parts", "Arm"),
         }
         for request, expected in requests.items():
             with self.subTest(request=request):
@@ -393,6 +646,138 @@ class WorkspaceInteractionTests(unittest.TestCase):
         workspace.close()
         window.close()
 
+    def test_voice_commands_rename_duplicate_move_and_trash_workspace_items(self):
+        window = QMainWindow()
+        stack = QStackedWidget(window)
+        workspace = WorkspaceScreen()
+        stack.addWidget(workspace)
+        window.setCentralWidget(stack)
+        self.addCleanup(window.close)
+        self.addCleanup(workspace.close)
+        self.addCleanup(workspace.refresh_timer.stop)
+        source_folder = Workspace.create_folder("Voice Source")
+        destination_folder = Workspace.create_folder("Voice Destination")
+        source_file = source_folder / "draft.obj"
+        source_file.write_text("mesh", encoding="utf-8")
+
+        renamed = workspace._execute_voice_command(
+            "rename_entry", "draft.obj|final"
+        )
+        copied = workspace._execute_voice_command(
+            "duplicate_entry", "final.obj|"
+        )
+        moved = workspace._execute_voice_command(
+            "move_entry", "final_copy.obj|Voice Destination"
+        )
+        removed = workspace._execute_voice_command(
+            "remove_folder", "Voice Source"
+        )
+
+        self.assertIn("final.obj", renamed)
+        self.assertIn("final_copy.obj", copied)
+        self.assertIn("Voice Destination", moved)
+        self.assertIn("recoverable workspace trash", removed)
+        self.assertTrue((destination_folder / "final_copy.obj").is_file())
+        self.assertFalse(source_folder.exists())
+
+    def test_voice_commands_move_and_reorder_workbench_holograms(self):
+        window = QMainWindow()
+        stack = QStackedWidget(window)
+        workspace = WorkspaceScreen()
+        stack.addWidget(workspace)
+        window.setCentralWidget(stack)
+        self.addCleanup(window.close)
+        self.addCleanup(workspace.close)
+        self.addCleanup(workspace.refresh_timer.stop)
+        items = []
+        for index in (1, 2, 3):
+            path = self.workspace_root / "3D" / f"part-{index}.obj"
+            path.write_text("v 0 0 0\n", encoding="utf-8")
+            item = self._make_workbench_item(index)
+            item["path"] = str(path)
+            items.append(item)
+        workspace._workbench_items = items
+        workspace.viewer.selected_workbench_item = 0
+        workspace._refresh_workbench(reset_zoom=True, update_camera=True)
+
+        workspace._execute_voice_command(
+            "move_hologram", "part-1|x|2"
+        )
+        workspace._execute_voice_command(
+            "combine_holograms", "part-1|part-2"
+        )
+        workspace._execute_voice_command(
+            "reorder_hologram", "part-1|bottom"
+        )
+
+        self.assertEqual(items[0]["offset"][0], 2.0)
+        self.assertEqual(
+            workspace._workbench_items[0]["name"],
+            "part-3",
+        )
+        self.assertEqual(
+            workspace._workbench_items[1]["group_id"],
+            workspace._workbench_items[2]["group_id"],
+        )
+        self.assertEqual(
+            Workspace.load_workbench_order(),
+            [
+                str((self.workspace_root / "3D" / "part-3.obj").resolve()),
+                str((self.workspace_root / "3D" / "part-1.obj").resolve()),
+                str((self.workspace_root / "3D" / "part-2.obj").resolve()),
+            ],
+        )
+
+    def test_voice_commands_align_and_edit_parametric_parts(self):
+        window = QMainWindow()
+        stack = QStackedWidget(window)
+        workspace = WorkspaceScreen()
+        stack.addWidget(workspace)
+        window.setCentralWidget(stack)
+        self.addCleanup(window.close)
+        self.addCleanup(workspace.close)
+        self.addCleanup(workspace.refresh_timer.stop)
+        project = self.workspace_root / "3D" / "Editable.aiko3d"
+        Workspace.save_design(project, {
+            "name": "Editable",
+            "parts": [{
+                "name": "Generated Part",
+                "shape": "box",
+                "position": [0.0, 0.0, 0.0],
+                "size": [1.0, 1.0, 1.0],
+            }],
+        })
+        Workspace.add_part(project, "sphere", "Upper")
+        design = Workspace.load_design(project)
+        design["parts"][0]["position"][0] = 4
+        Workspace.save_design(project, design)
+        workspace.selected_project = {
+            "path": str(project),
+            "kind": "model",
+            "name": project.stem,
+        }
+
+        workspace._execute_voice_command(
+            "align_parts", "Upper|Generated Part|x"
+        )
+        workspace._execute_voice_command(
+            "resize_part", "Upper|2|3|4"
+        )
+        workspace._execute_voice_command(
+            "group_parts", "Generated Part|Upper"
+        )
+        grouped = Workspace.load_design(project)
+        workspace._execute_voice_command("ungroup_parts", "Upper")
+        updated = Workspace.load_design(project)
+
+        self.assertEqual(grouped["parts"][1]["position"][0], 4)
+        self.assertEqual(grouped["parts"][1]["size"], [2, 3, 4])
+        self.assertEqual(
+            grouped["parts"][0]["group_id"],
+            grouped["parts"][1]["group_id"],
+        )
+        self.assertTrue(all("group_id" not in part for part in updated["parts"]))
+
     def test_voice_created_design_switches_from_circuits_and_loads_hologram(self):
         window = QMainWindow()
         stack = QStackedWidget(window)
@@ -432,9 +817,12 @@ class WorkspaceInteractionTests(unittest.TestCase):
             self.app.processEvents()
 
         created_path = self.workspace_root / "3D" / "chair for a 3D printer.aiko3d"
+        obj_path = created_path.with_suffix(".obj")
         self.assertTrue(created_path.is_file())
+        self.assertTrue(obj_path.is_file())
         self.assertEqual(workspace.project_type, "3D")
-        self.assertIn("added it to the workbench", result)
+        self.assertIn(obj_path.name, result)
+        self.assertIn("opened the design in the workbench", result)
         self.assertEqual(len(workspace._workbench_items), 1)
         self.assertEqual(
             Path(workspace._workbench_items[0]["path"]).resolve(),
@@ -484,7 +872,7 @@ class WorkspaceInteractionTests(unittest.TestCase):
             - workspace.assistant_status_panel.height()
             - 24,
         )
-        for status in ("Listening...", "Executing Task...", "Answering..."):
+        for status in ("Listening...", "Processing...", "Answering..."):
             with self.subTest(status=status):
                 with (
                     patch("frontend.GUI.GetAssistantStatus", return_value=status),
@@ -519,6 +907,19 @@ class WorkspaceInteractionTests(unittest.TestCase):
         )
         self.assertEqual(workspace.findChildren(OrbMapCanvas), [])
         workspace.close()
+
+    def test_answering_status_hides_pause_tip_but_keeps_controls_disabled(self):
+        screen = ConversationMapScreen()
+        self.addCleanup(screen.close)
+        with (
+            patch("frontend.GUI.GetMicrophoneStatus", return_value="False"),
+            patch("builtins.open", mock_open(read_data="Answering...")),
+        ):
+            screen.refresh_status()
+
+        self.assertEqual(screen.status_label.text(), "Answering...")
+        self.assertEqual(screen.mic_button.text(), "MIC OFF")
+        self.assertFalse(screen.input_device_combo.isEnabled())
 
     def test_map_refresh_and_animation_timers_pause_when_page_is_hidden(self):
         screen = ConversationMapScreen()
@@ -647,11 +1048,15 @@ class WorkspaceInteractionTests(unittest.TestCase):
             encoding="utf-8",
         )
         Workspace.import_project(source)
+        window = QMainWindow()
+        stack = QStackedWidget(window)
         screen = WorkspaceScreen()
+        stack.addWidget(screen)
+        window.setCentralWidget(stack)
+        self.addCleanup(window.close)
         self.addCleanup(screen.close)
         self.addCleanup(screen.refresh_timer.stop)
         screen._refresh_projects()
-        item = screen.project_list.item(0)
         load_started = threading.Event()
         finish_loading = threading.Event()
         self.addCleanup(finish_loading.set)
@@ -667,7 +1072,8 @@ class WorkspaceInteractionTests(unittest.TestCase):
             "load_mesh_for_workbench",
             side_effect=lambda path: (delayed_mesh_load(path), None),
         ):
-            screen.project_list.itemClicked.emit(item)
+            result = screen._execute_voice_command("open_project", "sample.obj")
+            self.assertEqual(result, "Opened sample.obj in the workspace.")
             self.assertTrue(load_started.wait(1))
             self.assertEqual(screen.status_label.text(), "Opening sample...")
             finish_loading.set()

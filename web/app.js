@@ -85,14 +85,54 @@ function showError(id, error) {
   document.querySelector(id).textContent = error instanceof Error ? error.message : String(error);
 }
 
+function addAssistantContent(node, text) {
+  const links = /\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)/g;
+  let position = 0;
+  let match;
+  while ((match = links.exec(text)) !== null) {
+    node.append(document.createTextNode(text.slice(position, match.index)));
+    try {
+      const url = new URL(match[2]);
+      if (
+        (url.protocol !== "https:" && url.protocol !== "http:") ||
+        !url.hostname ||
+        url.username ||
+        url.password
+      ) {
+        throw new Error("Unsupported link protocol");
+      }
+      const anchor = document.createElement("a");
+      anchor.href = url.href;
+      anchor.target = "_blank";
+      anchor.rel = "noopener noreferrer";
+      anchor.textContent = match[1];
+      node.append(anchor);
+    } catch {
+      node.append(document.createTextNode(match[0]));
+    }
+    position = links.lastIndex;
+  }
+  node.append(document.createTextNode(text.slice(position)));
+}
+
 function addMessage(text, role) {
   chatMessages.querySelector(".empty-state")?.remove();
   const node = document.createElement("div");
   node.className = `message ${role}`;
-  node.textContent = text;
+  if (role === "assistant") {
+    addAssistantContent(node, text);
+  } else {
+    node.textContent = text;
+  }
   chatMessages.append(node);
   chatMessages.scrollTop = chatMessages.scrollHeight;
   return node;
+}
+
+function spokenReply(text) {
+  return text
+    .split(/\n\s*Sources:\s*/i, 1)[0]
+    .replace(/\[\d+\]/g, "");
 }
 
 async function sendChat() {
@@ -109,10 +149,13 @@ async function sendChat() {
       body: JSON.stringify({ message, session_id: sessionID }),
     });
     const result = await response.json();
-    pending.textContent = result.reply;
+    pending.replaceChildren();
+    addAssistantContent(pending, result.reply);
     if (document.querySelector("#speak-replies").checked && "speechSynthesis" in window) {
       window.speechSynthesis.cancel();
-      window.speechSynthesis.speak(new SpeechSynthesisUtterance(result.reply));
+      window.speechSynthesis.speak(
+        new SpeechSynthesisUtterance(spokenReply(result.reply))
+      );
     }
   } catch (error) {
     pending.remove();
@@ -216,7 +259,11 @@ function scheduleForegroundReminder(reminder) {
   clearTimeout(reminderTimers.get(reminder.id));
   const timer = setTimeout(() => {
     showToast(`Reminder: ${reminder.title}`);
-    if ("Notification" in window && Notification.permission === "granted") {
+    if (
+      !reminder.push_enabled
+      && "Notification" in window
+      && Notification.permission === "granted"
+    ) {
       try {
         new Notification("AIKO reminder", { body: reminder.title, icon: "/icon.svg" });
       } catch {

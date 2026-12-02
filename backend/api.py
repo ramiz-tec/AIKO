@@ -1,8 +1,10 @@
+import asyncio
 import hmac
 import logging
 import os
 import threading
 from collections import OrderedDict
+from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -17,6 +19,17 @@ from starlette.staticfiles import StaticFiles
 from backend import ImageGeneration
 from backend.ImageGeneration import GenerateImage
 from backend.Reminders import ListReminders, SaveReminder
+from backend.ReminderPush import (
+    deliver_due_push_reminders_once,
+    pushover_credentials,
+    pushover_is_configured,
+)
+from backend.TaskPlanner import build_task_fallback_context
+from backend.WebResearch import (
+    answer_from_sources,
+    should_search_web,
+    search_web,
+)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -44,10 +57,59 @@ _groq_client = Groq(api_key=_groq_api_key) if _groq_api_key else None
 _chat_history: OrderedDict[str, list[dict[str, str]]] = OrderedDict()
 _chat_lock = threading.Lock()
 _chat_system_message = (
-    f"You are {_assistant_name}, a helpful voice assistant for {_username}. "
-    "Be friendly, concise, and direct. Do not claim to have performed actions "
-    "that were not done."
+    f"You are {_assistant_name}, a capable assistant for {_username}. "
+    "Speak in a calm, polished, courteous manner with restrained dry wit when "
+    "it fits. Be concise and clear, not sarcastic or theatrical. Do not imitate "
+    "any specific fictional character. Never claim an action was completed "
+    "unless a tool confirmed it. When you cannot perform a requested task, say "
+    "so plainly and offer a practical next step instead of pretending. Give "
+    "the direct answer first. By default, use one to three sentences or a "
+    "short list, then stop; omit unsolicited background, recaps, and follow-up "
+    "offers unless they are needed or requested. Treat questions and casual "
+    "conversation as conversation, not as instructions to perform a task. "
+    "Search only when the user asks for a search or the answer clearly depends "
+    "on current information. Treat each turn as a new topic unless the user "
+    "clearly refers to earlier context; stop pursuing a task when they change "
+    "subjects."
 )
+
+async def _reminder_push_loop() -> None:
+    while True:
+        try:
+            await asyncio.to_thread(deliver_due_push_reminders_once)
+        except Exception:
+            _logger.exception("Could not check for due iPhone reminders.")
+        await asyncio.sleep(15)
+
+
+@asynccontextmanager
+async def _lifespan(app: FastAPI):
+    app_token, user_key = pushover_credentials()
+    push_task = None
+    if app_token and user_key:
+        push_task = asyncio.create_task(_reminder_push_loop())
+        _logger.info("Pushover reminder delivery is enabled.")
+    elif app_token or user_key:
+        _logger.error(
+            "Pushover reminder delivery is disabled: configure both "
+            "PushoverAppToken and PushoverUserKey."
+        )
+    else:
+        _logger.warning(
+            "Pushover reminder delivery is disabled: credentials are not configured."
+        )
+    app.state.reminder_push_task = push_task
+    try:
+        yield
+    finally:
+        app.state.reminder_push_task = None
+        if push_task is not None:
+            push_task.cancel()
+            try:
+                await push_task
+            except asyncio.CancelledError:
+                pass
+
 
 app = FastAPI(
     title="AIKO API",
@@ -55,6 +117,7 @@ app = FastAPI(
     docs_url=None,
     redoc_url=None,
     openapi_url=None,
+    lifespan=_lifespan,
 )
 
 
@@ -86,6 +149,7 @@ class ReminderResponse(BaseModel):
     title: str
     due_at: datetime
     notified: bool
+    push_enabled: bool
 
 
 def _configured_api_key() -> str | None:
@@ -114,6 +178,7 @@ def _reminder_response(reminder: dict) -> ReminderResponse:
         title=str(reminder["title"]),
         due_at=datetime.fromisoformat(reminder["due_at"]),
         notified=bool(reminder.get("notified", False)),
+        push_enabled=pushover_is_configured(),
     )
 
 
@@ -144,33 +209,51 @@ def chat(request: ChatRequest) -> ChatResponse:
             _chat_history.move_to_end(request.session_id)
         history.append({"role": "user", "content": message})
         history[:] = history[-20:]
-        try:
-            completion = _groq_client.chat.completions.create(
-                model=_groq_model,
-                messages=[
-                    {"role": "system", "content": _chat_system_message},
-                    *history,
-                ],
-                max_tokens=1024,
-                temperature=0.7,
-            )
-        except Exception as error:
-            history.pop()
-            _logger.exception("AIKO chat provider request failed.")
-            raise HTTPException(
-                status_code=502,
-                detail="The chat provider request failed. Check the server logs.",
-            ) from error
+        task_context = build_task_fallback_context(message, platform="phone")
+        system_messages = [{"role": "system", "content": _chat_system_message}]
+        if task_context:
+            system_messages.append({"role": "system", "content": task_context})
+        if should_search_web(message):
+            try:
+                reply = answer_from_sources(
+                    message,
+                    search_web(message),
+                    _groq_client,
+                    _groq_model,
+                    conversation=history[:-1],
+                )
+            except Exception as error:
+                history.pop()
+                _logger.exception("AIKO web research request failed.")
+                raise HTTPException(
+                    status_code=502,
+                    detail="The web research request failed. Check the server logs.",
+                ) from error
+        else:
+            try:
+                completion = _groq_client.chat.completions.create(
+                    model=_groq_model,
+                    messages=[*system_messages, *history],
+                    max_tokens=1024,
+                    temperature=0.7,
+                )
+            except Exception as error:
+                history.pop()
+                _logger.exception("AIKO chat provider request failed.")
+                raise HTTPException(
+                    status_code=502,
+                    detail="The chat provider request failed. Check the server logs.",
+                ) from error
 
-        try:
-            reply = (completion.choices[0].message.content or "").strip()
-        except (AttributeError, IndexError, TypeError) as error:
-            history.pop()
-            _logger.exception("AIKO chat provider returned an invalid response.")
-            raise HTTPException(
-                status_code=502,
-                detail="The chat provider returned an invalid response.",
-            ) from error
+            try:
+                reply = (completion.choices[0].message.content or "").strip()
+            except (AttributeError, IndexError, TypeError) as error:
+                history.pop()
+                _logger.exception("AIKO chat provider returned an invalid response.")
+                raise HTTPException(
+                    status_code=502,
+                    detail="The chat provider returned an invalid response.",
+                ) from error
         if not reply:
             history.pop()
             raise HTTPException(

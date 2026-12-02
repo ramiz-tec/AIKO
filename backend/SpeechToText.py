@@ -131,7 +131,12 @@ def UniversalTranslator(Text):
 
 
 # Function to perform speech recognition using the WebDriver.
-def SpeechRecognition(timeout=2, phrase_time_limit=30, update_status=True):
+def SpeechRecognition(
+    timeout=2,
+    phrase_time_limit=30,
+    update_status=True,
+    pause_threshold=1.3,
+):
     """Capture speech from microphone and convert to text using Google Speech Recognition with improved continuous listening."""
     global ambient_noise_calibrated
     microphone_device_path = os.path.join(
@@ -157,11 +162,16 @@ def SpeechRecognition(timeout=2, phrase_time_limit=30, update_status=True):
                 ambient_noise_calibrated = True
            
             try:
-                audio = recognizer.listen(
-                    source,
-                    timeout=timeout,
-                    phrase_time_limit=phrase_time_limit,
-                )
+                previous_pause_threshold = recognizer.pause_threshold
+                try:
+                    recognizer.pause_threshold = pause_threshold
+                    audio = recognizer.listen(
+                        source,
+                        timeout=timeout,
+                        phrase_time_limit=phrase_time_limit,
+                    )
+                finally:
+                    recognizer.pause_threshold = previous_pause_threshold
                 if update_status:
                     SetAssistantStatus("Processing...")
                
@@ -173,7 +183,7 @@ def SpeechRecognition(timeout=2, phrase_time_limit=30, update_status=True):
                     return QueryModifier(text)
                 else:
                     if update_status:
-                        SetAssistantStatus("Translating...")
+                        SetAssistantStatus("Processing...")
                     return QueryModifier(UniversalTranslator(text))
                    
             except sr.UnknownValueError:

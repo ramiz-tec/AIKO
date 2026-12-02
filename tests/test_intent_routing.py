@@ -13,6 +13,7 @@ from backend.Music import (
     SPOTIFY_LIKED_SONGS_URL,
 )
 from backend.Workspace import parse_workspace_command
+import main
 
 
 class ImageGenerationRoutingTests(unittest.TestCase):
@@ -132,6 +133,38 @@ class ItemGenerationRoutingTests(unittest.TestCase):
                 self.assertIsNone(parse_workspace_command(request))
 
 
+class WorkspaceIntentRoutingTests(unittest.TestCase):
+    def test_workspace_voice_controls_route_to_workspace_intents(self):
+        requests = {
+            "move hologram Chair left": "workspace move_hologram Chair|x|-2",
+            "rename file Chair.aiko3d to Seat": (
+                "workspace rename_entry Chair.aiko3d|Seat"
+            ),
+        }
+        with patch.object(main, "_google_search_pending", False):
+            for request, expected in requests.items():
+                with self.subTest(request=request):
+                    self.assertEqual(main._classify_query(request), expected)
+
+
+class GoogleServiceIntentRoutingTests(unittest.TestCase):
+    def test_gmail_and_google_docs_commands_route_to_google_services(self):
+        requests = {
+            "send an email": "google_service email_compose",
+            "check my Gmail": "google_service email_inbox",
+            "draft a Google Doc about a volunteer plan": (
+                "google_service document a volunteer plan"
+            ),
+            "create a user agreement in a Google Doc": (
+                "google_service document user agreement"
+            ),
+        }
+        with patch.object(main, "_google_search_pending", False):
+            for request, expected in requests.items():
+                with self.subTest(request=request):
+                    self.assertEqual(main._classify_query(request), expected)
+
+
 class MusicRoutingTests(unittest.TestCase):
     def test_music_aliases_route_to_playback(self):
         requests = {
@@ -162,6 +195,35 @@ class GoogleSearchTests(unittest.TestCase):
             self.assertTrue(GoogleSearch(""))
 
         open_url.assert_called_once_with("https://www.google.com")
+
+
+class MainIntentClassificationTests(unittest.TestCase):
+    def test_casual_questions_are_not_routed_as_actions_or_web_searches(self):
+        requests = (
+            "Can you make sense of this?",
+            "What is research?",
+            "What is Google?",
+        )
+        for request in requests:
+            with self.subTest(request=request):
+                decision = f"general {request}"
+                with (
+                    patch("main._google_search_pending", False),
+                    patch("main.FirstLayerDMM", return_value=[decision]),
+                ):
+                    self.assertEqual(main._classify_query(request), decision)
+
+    def test_current_information_questions_route_to_web_research(self):
+        request = "What's the latest news about AI?"
+
+        with (
+            patch("main._google_search_pending", False),
+            patch("main.FirstLayerDMM") as classify,
+        ):
+            decision = main._classify_query(request)
+
+        self.assertEqual(decision, f"realtime {request}")
+        classify.assert_not_called()
 
 
 if __name__ == "__main__":

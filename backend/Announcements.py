@@ -5,7 +5,6 @@ from datetime import datetime
 _SPEECH_STOP_PHRASES = {
     "stop",
     "wait",
-    "shut up",
     "hold on",
     "pause",
 }
